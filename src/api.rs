@@ -20,6 +20,64 @@ pub const NOTION_VERSION: &str = "2026-12-01";
 pub const NOTION_BASE_URL: &str = "https://api.notion.com/v1";
 /// `User-Agent` sent with every request.
 pub const USER_AGENT: &str = "DevOsd-Notion-Plugin/0.1.0";
+/// Default global backoff when a `429` has no usable `Retry-After` (HTTP-date / missing).
+pub const DEFAULT_RETRY_AFTER_SECONDS: u64 = 60;
+/// Minimum global backoff for a `429` (in seconds).
+pub const MIN_RATE_LIMIT_BACKOFF_SECONDS: u64 = 10;
+/// Host clamp lower bound for `nextRefreshSeconds` / backoff values.
+pub const MIN_NEXT_REFRESH_CLAMP_SECONDS: u64 = 5;
+/// Host clamp upper bound for `nextRefreshSeconds` / backoff values.
+pub const MAX_NEXT_REFRESH_CLAMP_SECONDS: u64 = 3600;
+
+/// Deterministic per-fetch Notion API request budget.
+///
+/// The WASM sandbox has no wall clock or sleep, so the plugin cannot pace requests inside one
+/// `devosd_fetch` call. Instead each cycle may make at most [`crate::MAX_API_CALLS_PER_CYCLE`]
+/// HTTP requests and defers the rest with a short `nextRefreshSeconds` (10 s backlog cadence).
+/// Callers explicitly [`consume`](Self::consume) one slot before each request so the budget can
+/// never be exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestBudget {
+    remaining: u32,
+}
+
+impl RequestBudget {
+    /// Creates a budget for `limit` HTTP requests.
+    pub const fn new(limit: u32) -> Self {
+        Self { remaining: limit }
+    }
+
+    /// Requests left in this cycle.
+    #[allow(dead_code)]
+    pub const fn remaining(self) -> u32 {
+        self.remaining
+    }
+
+    /// `true` when no requests may be made in this cycle.
+    pub const fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// Consumes one request slot; returns `false` (without consuming) when exhausted.
+    pub fn consume(&mut self) -> bool {
+        if self.remaining == 0 {
+            false
+        } else {
+            self.remaining -= 1;
+            true
+        }
+    }
+}
+
+/// Computes the global rate-limit backoff for a `429` response:
+/// `max(retry_after.unwrap_or(60), 10)` clamped to `5..=3600` seconds. HTTP-date or missing
+/// `Retry-After` values map to the 60 s default (see [`parse_retry_after`]).
+pub fn rate_limit_backoff(retry_after: Option<u64>) -> u64 {
+    retry_after
+        .unwrap_or(DEFAULT_RETRY_AFTER_SECONDS)
+        .max(MIN_RATE_LIMIT_BACKOFF_SECONDS)
+        .clamp(MIN_NEXT_REFRESH_CLAMP_SECONDS, MAX_NEXT_REFRESH_CLAMP_SECONDS)
+}
 
 /// Errors produced by the Notion API client. Never contains the integration token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +119,14 @@ impl ApiError {
     /// `true` for 429 responses.
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, ApiError::RateLimited { .. })
+    }
+
+    /// Backoff seconds to apply for a `429` response (`None` for any other error).
+    pub fn rate_limit_backoff_seconds(&self) -> Option<u64> {
+        match self {
+            ApiError::RateLimited { retry_after, .. } => Some(rate_limit_backoff(*retry_after)),
+            _ => None,
+        }
     }
 
     /// HTTP status for error variants that came from an HTTP response.
@@ -764,6 +830,52 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_budget_consumes_slots_and_never_goes_negative() {
+        let mut budget = RequestBudget::new(3);
+        assert_eq!(budget.remaining(), 3);
+        assert!(!budget.exhausted());
+        assert!(budget.consume());
+        assert!(budget.consume());
+        assert_eq!(budget.remaining(), 1);
+        assert!(budget.consume());
+        assert!(budget.exhausted());
+        assert_eq!(budget.remaining(), 0);
+        assert!(!budget.consume());
+        assert_eq!(budget.remaining(), 0);
+
+        let empty = RequestBudget::new(0);
+        assert!(empty.exhausted());
+    }
+
+    #[test]
+    fn rate_limit_backoff_defaults_minimum_and_clamps() {
+        // Missing / HTTP-date Retry-After -> default 60 s.
+        assert_eq!(rate_limit_backoff(None), 60);
+        // Small Retry-After values are raised to the 10 s minimum.
+        assert_eq!(rate_limit_backoff(Some(0)), 10);
+        assert_eq!(rate_limit_backoff(Some(5)), 10);
+        assert_eq!(rate_limit_backoff(Some(9)), 10);
+        // Values in range are honored exactly.
+        assert_eq!(rate_limit_backoff(Some(10)), 10);
+        assert_eq!(rate_limit_backoff(Some(17)), 17);
+        assert_eq!(rate_limit_backoff(Some(3600)), 3600);
+        // Values above 3600 are clamped to the 3600 s maximum.
+        assert_eq!(rate_limit_backoff(Some(3601)), 3600);
+        assert_eq!(rate_limit_backoff(Some(u64::MAX)), 3600);
+
+        let limited = map_http_error(429, "{}", Some("17"));
+        assert_eq!(limited.rate_limit_backoff_seconds(), Some(17));
+        let http_date = map_http_error(
+            429,
+            "{}",
+            Some("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        assert_eq!(http_date.rate_limit_backoff_seconds(), Some(60));
+        let server = map_http_error(500, "{}", None);
+        assert_eq!(server.rate_limit_backoff_seconds(), None);
     }
 
     #[test]

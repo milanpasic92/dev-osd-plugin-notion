@@ -5,10 +5,10 @@
 //! `id`, `title` (rich text array), `url` and `properties` (full property schema). Search
 //! pagination uses `start_cursor` / `page_size` (100) with `has_more` / `next_cursor`.
 
-use crate::api::{ApiError, HttpTransport, NotionClient};
+use crate::api::{ApiError, HttpTransport, NotionClient, RequestBudget};
 use crate::model::Page;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `page_size` sent to `/v1/search`.
 pub const SEARCH_PAGE_SIZE: u32 = 100;
@@ -110,82 +110,181 @@ pub struct DiscoveryOutcome {
     pub truncated: bool,
 }
 
-/// Runs a paginated `/v1/search` for data sources (max `max_pages` pages, deduplicated by ID,
-/// sorted by title/id).
-pub fn discover_bases<T: HttpTransport>(
-    client: &NotionClient<'_, T>,
-    max_pages: usize,
-) -> Result<DiscoveryOutcome, ApiError> {
-    let max_pages = max_pages.max(1);
-    let mut cursor: Option<String> = None;
-    let mut by_id: BTreeMap<String, DiscoveredBase> = BTreeMap::new();
-    let mut pages_fetched = 0usize;
-    let mut truncated = false;
+/// Incremental paginated `/v1/search` state so discovery can span multiple fetch cycles within
+/// the per-cycle request budget (WASM has no clock/sleep; pages are resumed across cycles).
+///
+/// Only small entry fields (id/title/url/object) are retained for all discovered data sources;
+/// full property-schema `meta` is kept only for the `wanted_meta` IDs (the currently selected
+/// bases, at most 7) to bound memory across pages. All other entries have `meta = None` at insert
+/// and in outcomes; wanted metadata is attached again in [`Self::partial_entries`].
+#[derive(Debug, Clone, Default)]
+pub struct DiscoveryPager {
+    cursor: Option<String>,
+    by_id: BTreeMap<String, DiscoveredBase>,
+    meta_by_id: BTreeMap<String, DataSourceMeta>,
+    wanted_meta: BTreeSet<String>,
+    pages_fetched: usize,
+    complete: bool,
+    truncated: bool,
+}
 
-    loop {
-        let mut body = Map::new();
-        body.insert(
-            "filter".to_string(),
-            serde_json::json!({ "property": "object", "value": "data_source" }),
-        );
-        body.insert(
-            "page_size".to_string(),
-            serde_json::json!(SEARCH_PAGE_SIZE),
-        );
-        if let Some(cursor_value) = &cursor {
-            body.insert("start_cursor".to_string(), serde_json::json!(cursor_value));
-        }
-
-        let value = client.search(&Value::Object(body))?;
-        pages_fetched += 1;
-        let page = parse_search_page(&value)?;
-        for entry in page.results {
-            match by_id.get_mut(&entry.id) {
-                Some(existing) => {
-                    if existing.title.trim().is_empty() && !entry.title.trim().is_empty() {
-                        existing.title = entry.title;
-                    }
-                    if existing.url.trim().is_empty() && !entry.url.trim().is_empty() {
-                        existing.url = entry.url;
-                    }
-                    if existing.meta.is_none() && entry.meta.is_some() {
-                        existing.meta = entry.meta;
-                    }
-                }
-                None => {
-                    by_id.insert(entry.id.clone(), entry);
-                }
-            }
-        }
-
-        if !page.has_more {
-            break;
-        }
-        let Some(next_cursor) = page.next_cursor else {
-            break;
-        };
-        if pages_fetched >= max_pages {
-            truncated = true;
-            break;
-        }
-        if cursor.as_deref() == Some(next_cursor.as_str()) {
-            break;
-        }
-        cursor = Some(next_cursor);
+impl DiscoveryPager {
+    /// Starts a fresh search pager that keeps no property metadata for any entry.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    let mut entries: Vec<DiscoveredBase> = by_id.into_values().collect();
+    /// Starts a fresh search pager that retains property metadata only for `ids` (the selected
+    /// bases); metadata for all other discovered entries is stripped at insert time.
+    pub fn with_wanted_meta(ids: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            wanted_meta: ids.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether all pages (or the page cap) have been fetched.
+    #[allow(dead_code)]
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Entries accumulated so far, deduplicated and sorted deterministically (title, then ID),
+    /// with property metadata attached only for the `wanted_meta` (selected) IDs.
+    pub fn partial_entries(&self) -> Vec<DiscoveredBase> {
+        let mut entries: Vec<DiscoveredBase> = self
+            .by_id
+            .values()
+            .cloned()
+            .map(|mut entry| {
+                entry.meta = self
+                    .wanted_meta
+                    .contains(&entry.id)
+                    .then(|| self.meta_by_id.get(&entry.id).cloned())
+                    .flatten();
+                entry
+            })
+            .collect();
+        sort_discovered(&mut entries);
+        entries
+    }
+
+    /// Fetches search pages while the request `budget` allows, up to `max_pages` pages total.
+    ///
+    /// Returns `Ok(Some(outcome))` when discovery is complete (all pages, page cap, cursor loop
+    /// guard, or error-free end) and `Ok(None)` when the cycle budget was exhausted while more
+    /// pages remain (call [`Self::step`] again next cycle to resume from the saved cursor).
+    pub fn step<T: HttpTransport>(
+        &mut self,
+        client: &NotionClient<'_, T>,
+        max_pages: usize,
+        budget: &mut RequestBudget,
+    ) -> Result<Option<DiscoveryOutcome>, ApiError> {
+        if self.complete {
+            return Ok(Some(self.outcome()));
+        }
+        let max_pages = max_pages.max(1);
+        loop {
+            if !budget.consume() {
+                return Ok(None);
+            }
+            let mut body = Map::new();
+            body.insert(
+                "filter".to_string(),
+                serde_json::json!({ "property": "object", "value": "data_source" }),
+            );
+            body.insert(
+                "page_size".to_string(),
+                serde_json::json!(SEARCH_PAGE_SIZE),
+            );
+            if let Some(cursor_value) = &self.cursor {
+                body.insert("start_cursor".to_string(), serde_json::json!(cursor_value));
+            }
+
+            let value = client.search(&Value::Object(body))?;
+            self.pages_fetched += 1;
+            let page = parse_search_page(&value)?;
+            for mut entry in page.results {
+                // Bound pager memory: never retain property schemas for unselected entries; keep
+                // selected entries' metadata in a separate small map and strip it from the entry.
+                let meta = if self.wanted_meta.contains(&entry.id) {
+                    entry.meta.take()
+                } else {
+                    entry.meta = None;
+                    None
+                };
+                if let Some(meta) = meta {
+                    self.meta_by_id.entry(entry.id.clone()).or_insert(meta);
+                }
+                match self.by_id.get_mut(&entry.id) {
+                    Some(existing) => {
+                        if existing.title.trim().is_empty() && !entry.title.trim().is_empty() {
+                            existing.title = entry.title;
+                        }
+                        if existing.url.trim().is_empty() && !entry.url.trim().is_empty() {
+                            existing.url = entry.url;
+                        }
+                    }
+                    None => {
+                        self.by_id.insert(entry.id.clone(), entry);
+                    }
+                }
+            }
+
+            if !page.has_more {
+                self.complete = true;
+                break;
+            }
+            let Some(next_cursor) = page.next_cursor else {
+                self.complete = true;
+                break;
+            };
+            if self.pages_fetched >= max_pages {
+                self.truncated = true;
+                self.complete = true;
+                break;
+            }
+            if self.cursor.as_deref() == Some(next_cursor.as_str()) {
+                self.complete = true;
+                break;
+            }
+            self.cursor = Some(next_cursor);
+        }
+        Ok(Some(self.outcome()))
+    }
+
+    fn outcome(&self) -> DiscoveryOutcome {
+        DiscoveryOutcome {
+            entries: self.partial_entries(),
+            pages_fetched: self.pages_fetched,
+            truncated: self.truncated,
+        }
+    }
+}
+
+fn sort_discovered(entries: &mut [DiscoveredBase]) {
     entries.sort_by(|a, b| {
         let left = a.title.trim().to_lowercase();
         let right = b.title.trim().to_lowercase();
         left.cmp(&right).then_with(|| a.id.cmp(&b.id))
     });
+}
 
-    Ok(DiscoveryOutcome {
-        entries,
-        pages_fetched,
-        truncated,
-    })
+/// Runs a paginated `/v1/search` for data sources (max `max_pages` pages, deduplicated by ID,
+/// sorted by title/id) without a request budget (used by direct callers/tests).
+#[allow(dead_code)]
+pub fn discover_bases<T: HttpTransport>(
+    client: &NotionClient<'_, T>,
+    max_pages: usize,
+) -> Result<DiscoveryOutcome, ApiError> {
+    let mut pager = DiscoveryPager::new();
+    let mut budget = RequestBudget::new(u32::MAX);
+    loop {
+        match pager.step(client, max_pages, &mut budget)? {
+            Some(outcome) => return Ok(outcome),
+            None => continue,
+        }
+    }
 }
 
 /// Parses one `/v1/search` response page.
@@ -654,6 +753,163 @@ mod tests {
         let error = discover_bases(&client, MAX_DISCOVERY_PAGES).unwrap_err();
         assert!(matches!(error, ApiError::Parse(_)));
         assert!(error.to_string().contains("results"));
+    }
+
+    #[test]
+    fn discovery_pager_resumes_across_cycles_within_request_budget() {
+        let transport = ScriptedTransport::new(vec![
+            MockReply::Json(
+                200,
+                json!({
+                    "object": "list",
+                    "has_more": true,
+                    "next_cursor": "c1",
+                    "results": [
+                        { "object": "data_source", "id": "ds-2", "title": [{ "plain_text": "Beta" }] }
+                    ]
+                }),
+            ),
+            MockReply::Json(
+                200,
+                json!({
+                    "object": "list",
+                    "has_more": true,
+                    "next_cursor": "c2",
+                    "results": [
+                        { "object": "data_source", "id": "ds-1", "title": [{ "plain_text": "Alpha" }] }
+                    ]
+                }),
+            ),
+            MockReply::Json(
+                200,
+                json!({
+                    "object": "list",
+                    "has_more": false,
+                    "next_cursor": null,
+                    "results": [
+                        { "object": "data_source", "id": "ds-3", "title": [{ "plain_text": "Gamma" }] }
+                    ]
+                }),
+            ),
+        ]);
+        let client = NotionClient::new("tok", &transport);
+        let mut pager = DiscoveryPager::new();
+        assert!(!pager.is_complete());
+
+        // Budget of 1 request per cycle: one page per step, partial entries accumulate.
+        let mut budget = RequestBudget::new(1);
+        assert!(pager
+            .step(&client, MAX_DISCOVERY_PAGES, &mut budget)
+            .unwrap()
+            .is_none());
+        assert!(budget.exhausted());
+        let partial: Vec<String> = pager
+            .partial_entries()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(partial, vec!["ds-2"]);
+        assert_eq!(transport.requests().len(), 1);
+
+        let mut budget = RequestBudget::new(1);
+        assert!(pager
+            .step(&client, MAX_DISCOVERY_PAGES, &mut budget)
+            .unwrap()
+            .is_none());
+        assert_eq!(transport.requests().len(), 2);
+        let second_request: Value =
+            serde_json::from_str(transport.requests()[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(second_request["start_cursor"], "c1");
+
+        let mut budget = RequestBudget::new(1);
+        let outcome = pager
+            .step(&client, MAX_DISCOVERY_PAGES, &mut budget)
+            .unwrap()
+            .expect("third page completes discovery");
+        assert!(pager.is_complete());
+        let ids: Vec<&str> = outcome
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["ds-1", "ds-2", "ds-3"]);
+        assert_eq!(outcome.pages_fetched, 3);
+        assert!(!outcome.truncated);
+        assert_eq!(transport.requests().len(), 3);
+        let third_request: Value =
+            serde_json::from_str(transport.requests()[2].body.as_deref().unwrap()).unwrap();
+        assert_eq!(third_request["start_cursor"], "c2");
+    }
+
+    #[test]
+    fn discovery_pager_keeps_metadata_only_for_wanted_selected_ids() {
+        let transport = ScriptedTransport::new(vec![MockReply::Json(
+            200,
+            json!({
+                "object": "list",
+                "has_more": false,
+                "next_cursor": null,
+                "results": [
+                    {
+                        "object": "data_source",
+                        "id": "ds-1",
+                        "title": [ { "plain_text": "Tasks" } ],
+                        "properties": {
+                            "Name": { "type": "title", "title": {} },
+                            "Status": { "type": "status", "status": { "options": [ { "name": "Done" } ] } }
+                        }
+                    },
+                    {
+                        "object": "data_source",
+                        "id": "ds-2",
+                        "title": [ { "plain_text": "Projects" } ],
+                        "properties": {
+                            "Name": { "type": "title", "title": {} },
+                            "Due": { "type": "date", "date": {} }
+                        }
+                    }
+                ]
+            }),
+        )]);
+        let client = NotionClient::new("tok", &transport);
+        let mut pager = DiscoveryPager::with_wanted_meta(vec!["ds-1".to_string()]);
+        let mut budget = RequestBudget::new(3);
+        let outcome = pager
+            .step(&client, MAX_DISCOVERY_PAGES, &mut budget)
+            .unwrap()
+            .expect("discovery complete");
+        assert_eq!(outcome.entries.len(), 2);
+        let tasks = outcome
+            .entries
+            .iter()
+            .find(|entry| entry.id == "ds-1")
+            .unwrap();
+        let meta = tasks.meta.as_ref().expect("selected base metadata attached");
+        assert_eq!(meta.title_property_names(), vec!["Name"]);
+        assert_eq!(meta.property("Status").unwrap().options, vec!["Done"]);
+        let projects = outcome
+            .entries
+            .iter()
+            .find(|entry| entry.id == "ds-2")
+            .unwrap();
+        assert!(
+            projects.meta.is_none(),
+            "unselected entry metadata is stripped at insert"
+        );
+
+        let partial = pager.partial_entries();
+        assert!(partial
+            .iter()
+            .find(|entry| entry.id == "ds-1")
+            .unwrap()
+            .meta
+            .is_some());
+        assert!(partial
+            .iter()
+            .find(|entry| entry.id == "ds-2")
+            .unwrap()
+            .meta
+            .is_none());
     }
 
     #[test]

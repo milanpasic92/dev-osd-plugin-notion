@@ -6,10 +6,11 @@ with an Internal Integration / internal connection token and renders selected No
 (data sources) as OSD tables.
 
 Current status (`0.1.0`): packages **OSD-64 + OSD-67** (scaffold, token Connect/Test, API
-client, property flattening), **OSD-65** (database discovery + dynamic database selection) and
+client, property flattening), **OSD-65** (database discovery + dynamic database selection),
 **OSD-66** (dynamic per-base settings, row templates/columns, sort/filter, multi-section
-tables). Change markers / polling refinements (n3) and Pages (n4, deferred) are not part of this
-branch.
+tables) and **OSD-68** (60 s default poll, deterministic request budget, 429 `Retry-After`
+backoff, in-memory cached rows/errors and added/changed/removed change markers). Pages (OSD-69,
+n4) are deferred and not part of this branch.
 
 ## Install in DevOsd
 
@@ -76,12 +77,13 @@ refresh after it is set or changed:
   dynamic settings form still includes the `notion_token` secret field so the token stays
   editable.
 - **Network/host/API errors:** shown as `Could not reach Notion: ...` and retried on the next
-  refresh.
+  refresh. HTTP 429 sets the global rate-limit backoff (see [Rate limits and request
+  budget](#rate-limits-request-budget-and-429-backoff)).
 - **Caching:** the validation result (valid or 401/403 invalid) is cached in plugin memory for
   the worker lifetime, keyed by a non-cryptographic fingerprint (FNV-1a) of the token; the token
   itself is never kept in the cache. Later refreshes do not call `/users/me` again. Changing the
-  token in settings changes the fingerprint and re-validates; restarting the plugin worker clears
-  the cache.
+  token in settings changes the fingerprint and re-validates (all in-memory caches/markers are
+  reset); restarting the plugin worker clears the cache.
 
 ## Database discovery (`OSD-65`)
 
@@ -99,7 +101,9 @@ refresh after it is set or changed:
   refreshes). It refreshes when the token fingerprint changes, on worker restart, or every
   **15 fetch cycles** (so `/v1/search` is not called every 60 s refresh). If a refresh fails while
   a cached discovery exists, the cached list is kept and the search is retried after the next 15
-  cycles.
+  cycles. Paginated search runs inside the per-cycle request budget: when the budget (or a 429
+  backoff) interrupts paging, the cursor and partial entries are kept in memory and the search
+  resumes on the next cycles (partial entries are already shown as settings options).
 - **Errors:** HTTP 401 during search is treated as an invalid token; HTTP 403 / other errors
   produce a clear error view (`Could not list Notion databases: ...`) with the token field still
   editable and no crash.
@@ -133,6 +137,13 @@ characters (e.g. `base_f336d0bc-b841-465b-8045-024475c079dd_template`). If sever
 sanitize to the same fragment (e.g. `abc` / `ABC`), every member of that colliding group gets a
 deterministic hash suffix derived from the data source ID (`base_<fragment>-<16-hex-hash>_...`),
 so key prefixes do not depend on selection order.
+
+**Migration note (colliding IDs, earlier `feature/tables` builds):** before this fix, colliding
+key prefixes used an order-based suffix (`-2`, `-3`, ... in selection order). They now use the
+order-independent 16-hex hash suffix above. Non-colliding data source IDs keep the exact same
+`base_<id>_<suffix>` keys and settings are untouched; for a colliding group (`abc`/`ABC`, or IDs
+that sanitize to the same fragment), previously saved per-base settings under the old `-2`/`-3`
+keys are orphaned and need to be re-entered once under the new hash-suffixed field names.
 
 ### Per-base fields
 
@@ -183,7 +194,7 @@ With `2026-12-01`, data source queries return only the title property unless `fi
 is passed. The plugin automatically passes repeated `filter_properties` query parameters for the
 configured title property and all properties needed by the template/columns.
 
-## Table rendering, sections, refresh and caching (`OSD-66`)
+## Table rendering, sections, refresh, cache and change markers (`OSD-66` + `OSD-68`)
 
 - For each selected base (in settings order, up to 7), the plugin loads schema metadata (cached
   per base in memory; refreshed from discovery search results every 15 cycles, otherwise fetched
@@ -198,45 +209,137 @@ configured title property and all properties needed by the template/columns.
 - Output is multi-section: `PluginOutput::from_sections(sections).with_next_refresh_seconds(next)
   .with_settings_schema(schema)`. One `Section` per selected base:
   - `id`: stable `base-<sanitized data source id>` (UUID example `base-f336d0bc-...`; change
-    tracking namespace for n3).
+    tracking namespace + stable section id).
   - `title`: `_section` setting or database/discovered title (<=64 chars).
-  - `maxRows`: `_limit` (1..=50).
-  - `summary`: `"{n} rows"` (`"1 row"` for one), or `"Update failed: <message>"` with tone `crit`
-    when a refresh failed but cached last successful rows are available.
-  - `items`: up to `_limit` pages with stable page IDs.
+  - `maxRows`: `_limit` (1..=50), increased by the number of active transient removed-row
+    markers and clamped to `1..=64` (so removed rows are not clipped by the host, within the
+    hard 64-row/output-budget caps).
+  - `summary`: `"{n} rows"` (`"1 row"` for one), plus ` · +a ~c −r` change counts when any
+    active marker is shown (`a` added, `c` changed, `r` removed; summary text <=120 chars).
+    When a refresh failed but cached last successful rows exist the summary is instead
+    `"Update failed: <message>"` (or `"Rate limited — cached rows (retry in <n>s)"`) with tone
+    `crit`; the rows and any frozen change markers are still shown.
+  - `items`: up to `_limit` pages with stable Notion page IDs (plus transient removed rows),
+    with `changed`/`highlight` markers as documented below.
   - Per-base metadata/config/query failures render `Section::from_error(title, message)` (<=240
     chars; no cached rows) only when no cached rows can be shown; if cached rows exist they are
-    kept with the critical `Update failed: ...` summary instead, and other bases still render.
+    kept with the critical summary notice instead, and other bases still render. A base deferred
+    by the request budget renders cached rows if available, otherwise a neutral
+    `"Queued — request budget reached; refreshing shortly"` summary (not an error).
 - **Per-base refresh scheduling (virtual clock):** WASM has no wall clock, so the plugin
   accumulates virtual elapsed seconds from the `nextRefreshSeconds` value it returned on the
   previous fetch, **clamped per base to `min(previous nextRefreshSeconds, base _refresh)`** to
   bound distortion when the host triggers immediate refreshes (settings change / Refresh now).
   A base is **due** when it was never fetched, when its query-affecting settings changed
   (`_title`, `_columns`, `_template`, `_sort`, `_filter`, `_limit` fingerprint), or when elapsed
-  >= `_refresh`. All due bases are queried in that refresh; non-due bases render their cached last
-  successful pages (or cached error rows). On a due attempt elapsed resets to 0 (also on failure,
-  so failed bases retry on their refresh interval) and last successful pages are retained on
-  failure. `_section` and `_refresh` changes render from cache / reschedule immediately. The
-  returned `nextRefreshSeconds` is `max(10, min remaining due time)` clamped to `5..=3600` (60
-  when no bases are selected), so the default 60 s polling queries all due bases each refresh. A
-  settings change triggers an immediate host refresh; query-affecting changes force that base's
-  query so the change is visible on the next fetch.
+  >= `_refresh`. Due bases are processed in selected order within the per-cycle request budget;
+  non-due bases render their cached last successful pages (or cached error rows).
+  - On a **successful** query elapsed resets to 0, last successful pages are updated, markers are
+    diffed/decremented and the config fingerprint is stored.
+  - On a non-429 failure (HTTP error, parse error, timeout) elapsed resets to 0 and the fingerprint
+    is stored (failed bases retry on their refresh interval); the last successful pages and
+    markers are retained/frozen and the error notice is shown.
+  - On **HTTP 429** the attempt does not mark the base as refreshed (the base stays due) and the
+    global rate-limit backoff takes over (see below); cached rows and markers are kept/frozen.
+  - A base deferred because the cycle request budget was exhausted keeps its previous schedule
+    fields, so it **remains due** on the next cycle.
+  - `_section` and `_refresh` changes render from cache / reschedule immediately; query-affecting
+    changes force that base's query so the change is visible on the next fetch.
+  - The returned `nextRefreshSeconds` is `max(10, min remaining due time)` clamped to
+    `5..=3600` (60 when no bases are selected and no work is pending). While backlog work
+    remains (discovery pages, deferred due metadata/queries) it is the short **10 s** backlog
+    cadence; while a 429 backoff is active it is the remaining backoff (`max(10, remaining)`,
+    clamped `5..=3600`).
+- **In-memory cache / offline / restart semantics:** all caches live only in the WASM static
+  plugin state (worker lifetime): connection validation, discovery entries/cursor, per-base
+  metadata, schedules, last successful pages per base, rendered-row snapshots and active change
+  markers. There is no disk/host storage cache for WASM plugins. During an error, timeout or 429
+  backoff the last successful pages are rendered with a critical summary notice instead of a
+  blank section; `section.error` is used only when no cached rows exist for that base. On
+  **worker restart** (app/plugin reload) the cache is lost: the next fetch re-validates the
+  token, rediscovers databases, re-fetches metadata/queries and establishes fresh marker
+  baselines (no cached rows or markers survive a restart). Changing the token or deselecting a
+  base evicts its metadata, schedule, snapshot and markers.
 - Order of selected bases is preserved; discovery/search results are only sorted for the
-  settings options list. Metadata and schedule state for deselected bases are evicted on the next
-  fetch. Last successful pages are cached in memory (ready for n3 change markers/poll
-  integration).
+  settings options list.
+
+### Change markers (`OSD-68`)
+
+Stable item IDs are the Notion page IDs. The plugin keeps a per-base snapshot of the last
+successful rendered rows (page id -> rendered row text) in memory and diffs each successful base
+query against it:
+
+| Change | Detection | Marker | Meaning |
+| --- | --- | --- | --- |
+| Added | page id not in the previous snapshot | `changed: true`, `highlight: "ok"` (green) | New row appeared in the displayed result set. |
+| Changed | same page id, rendered row text differs | `changed: true`, `highlight: "warn"` (yellow) | A displayed field/status/date (anything in the template/columns) changed. |
+| Removed | page id was in the previous snapshot but is missing now | transient row with the same page id, text `− <old rendered text>` (truncated to 120 chars), `changed: true`, `highlight: "crit"` (red) | Row disappeared from the displayed result set; shown as a red transient row. |
+
+- **Hold cycles:** explicit markers hold for `CHANGE_HOLD_CYCLES = 2` successful renders. A diff
+  is detected on a successful fetch with `remaining = 2` (visible immediately); each following
+  **successful** fetch for that base decrements the counter by 1 (still visible at 1) and the
+  marker expires at 0. Error/429/timeout/deferred/non-due cycles do not decrement counters
+  (markers are frozen and still rendered on cached rows) and do not create new markers. A page
+  whose text changes again or reappears after being removed is re-detected as changed/added with
+  a fresh hold counter.
+- **Removed rows:** active removed markers are appended after the real rows; the section
+  `maxRows` is increased by the active removed-row count (clamped to `1..=64`) so the host does
+  not clip them; items are truncated to the effective 64-row hard cap and the output budget still
+  applies (worst case with markers/removed rows stays <=60 KiB).
+- **Baselines / resets:** the first successful fetch for a base (worker restart, token change, or
+  new/deselected-then-reselected base) establishes the snapshot with **no markers**. When any
+  per-base setting changes (title property, columns, template, sort, filter, limit, refresh or
+  section title — tracked by a separate display/config fingerprint) the snapshot and markers are
+  cleared; the next successful refresh establishes a new baseline with no markers. Deselecting a
+  base evicts its snapshot and markers with its schedule and metadata.
+
+## Rate limits: request budget and 429 backoff
+
+The WASM sandbox has **no clock or sleep**, so the plugin cannot pace requests in real time
+inside one `devosd_fetch` call. Instead it enforces a deterministic **request budget** and a
+virtual-time backoff:
+
+- **Per-cycle budget:** at most **3 Notion API HTTP requests** (`MAX_API_CALLS_PER_CYCLE = 3`)
+  are made in one `devosd_fetch` cycle, counting token validation (`/users/me`), `/v1/search`
+  pages, metadata (`/v1/data_sources/{id}`) and row queries (`/v1/data_sources/{id}/query`).
+  Work is processed in priority order: **discovery pages -> missing metadata for due selected
+  bases -> due base queries**. Deferred due bases remain due on the next cycle; while any work
+  remains (in-progress discovery pages or deferred metadata/queries) `nextRefreshSeconds` is the
+  short **10 s** backlog cadence, so a backlog drains at <=3 requests per 10 s (~0.3 req/s
+  average) and never exceeds the budget in a cycle. When idle, the normal per-base schedule
+  applies (default **60 s** poll).
+- **HTTP 429 (`RateLimited { retry_after }`):** `Retry-After` is parsed as decimal seconds;
+  missing or HTTP-date values (no wall clock to convert them) fall back to **60 s**. The global
+  backoff is `max(retry_after.unwrap_or(60), 10)` clamped to **5..=3600 s** (`nextRefreshSeconds =
+  backoff`). On a 429 the cycle stops immediately (no further queries/metadata/search pages are
+  attempted, including other due bases) and the base stays due so it retries after the backoff.
+- **While backing off** (`rate_limit_backoff > 0`, decremented by the virtual elapsed interval
+  from the previous `nextRefreshSeconds`, clamped to `min(elapsed_step, last_backoff_interval)`
+  so a host-forced early refresh with a stale/oversized interval cannot consume the Retry-After
+  window prematurely): **all** API calls are skipped (token validation, discovery/search,
+  metadata, queries). Cached rows/summaries (or cached error info) are rendered with a critical
+  rate-limit notice (`"Rate limited — cached rows (retry in <n>s)"` or a rate-limit error for
+  bases without cached rows); last good pages and markers are preserved and frozen; discovery
+  pagination progress is kept. `nextRefreshSeconds = max(10, remaining backoff)` clamped to
+  `5..=3600`. Once the backoff expires, normal fetching resumes (discovery continues from its
+  saved cursor, due bases are retried within the budget).
+- Rate-limit errors/notices never include the token or `Authorization` header.
 
 ## Limits and validation summary
 
 | Item | Limit |
 | --- | --- |
-| `/v1/search` | `page_size=100`, max 10 pages per discovery refresh, cached for 15 fetch cycles |
+| Notion API requests | **<=3 HTTP requests per `devosd_fetch` cycle** (token, search, metadata, queries); backlog drains on 10 s cycles (~0.3 req/s average) |
+| 429 backoff | `max(Retry-After seconds or 60, 10)`, clamped **5..=3600 s**; all API calls skipped while backing off |
+| `/v1/search` | `page_size=100`, max 10 pages per discovery refresh (resumable across cycles), cached for 15 fetch cycles |
 | Selected bases | max 7 rendered/configured (64-field `settingsSchema` cap: token + selection + 8 fields/base) |
 | Dynamic schema fields | <=64, validated against manifest `settings` rules (token secret key declared in `capabilities.secrets`) |
 | Row limit | integer clamped 1..=50 (`page_size`, section `maxRows`) |
 | Per-base refresh | integer clamped 10..=300 s, default 60 |
-| Plugin `nextRefreshSeconds` | `max(10, min remaining)` clamped 5..=3600; 60 when no bases |
-| Row text | single line, <=120 Unicode scalar values incl. `…`; page ID item id |
+| Plugin `nextRefreshSeconds` | `max(10, min remaining due/backoff)` clamped 5..=3600; 10 while backlog remains; 60 when idle and no bases |
+| Change markers | hold `CHANGE_HOLD_CYCLES = 2` successful renders; frozen on errors/backoff/non-due cycles; cleared on baseline/config reset |
+| Section rows with removed markers | `min(maxRows = _limit + active removed rows, 64)`; items hard-capped at 64 |
+| Row text | single line, <=120 Unicode scalar values incl. `…`; page ID item id; removed marker `− <old text>` <=120 chars |
 | Section title | <=64 chars (normalized/truncated) |
 | Filter JSON | <=8192 bytes, JSON object |
 | Output JSON | **<=60 KiB enforced budget** (4 KiB headroom under the 64 KiB host cap), shared by sections + settingsSchema |
@@ -253,13 +356,22 @@ deterministically budgets every returned output to **<=60 KiB** (61,440 bytes) b
    the end of the `selected_bases` list first (currently selected base IDs are preserved until
    last; fields with no options left are omitted) — relevant only for very large discovery lists.
 3. Rows are then removed from the **last** sections first (preserving earlier bases and earlier
-   rows; `"{n} rows"` summaries are updated); section structure is kept.
+   rows; Neutral summaries are recomputed from the remaining items, keeping `"{n} rows"` plus
+   accurate ` · +a ~c −r` marker counts and not counting transient removed rows as regular
+   rows); section structure is kept.
 4. If even the overhead cannot fit, a valid error view plus only the `notion_token` field is
    returned as a last-resort fallback.
 
-Worst-case tests cover 7 bases × 50 rows × 120-char values with many/long properties and huge
-discovery option lists, asserting serialized JSON <=60 KiB, <=64 KiB host cap, and a valid
-output (no invalid-output error state).
+Worst-case tests cover 7 bases × 50 rows × 120-char values with many/long properties, huge
+discovery option lists, and active change markers/transient removed rows, asserting serialized
+JSON <=60 KiB, <=64 KiB host cap, and a valid output (no invalid-output error state).
+
+**Budget measurement note (struct vs wire):** `serialized_output_len` measures the
+`PluginOutput` struct with `serde_json::to_string` using the same wire field names and
+`skip_serializing_if` rules as `PluginOutput::to_json`. `to_json` then normalizes/clamps/
+truncates fields (or replaces invalid output with a shorter error view), which can only shrink
+the serialized output, so the <=60 KiB bound holds for the final returned JSON (4 KiB below the
+64 KiB host limit).
 
 ## Security and limits
 
@@ -275,11 +387,15 @@ output (no invalid-output error state).
 - **Logging:** only request outcomes (status codes, Notion error code/message, workspace name,
   discovery counts, base IDs/error text) are logged; never the token or `Authorization` header.
 - **Notion rate limits:** per-connection limits apply (~180 requests/min on most plans, ~3 req/s
-  for data source queries on some endpoints). The plugin caches discovery (15 cycles), metadata
-  per base, and last pages for non-due bases to reduce request volume; it still makes 1 query per
-  due base per refresh interval. HTTP `429` includes `Retry-After`, surfaced as
-  `ApiError::RateLimited { retry_after, .. }` for decimal-seconds values (HTTP-date values are
-  ignored because WASM has no wall clock). Rate-limit backoff/change-marker integration is n3.
+  for data source queries on some endpoints). The plugin caps every `devosd_fetch` cycle at 3
+  Notion API HTTP requests (priority: discovery pages -> missing metadata -> due queries), caches
+  discovery (15 cycles), metadata per base and last pages/snapshots/markers in memory, and
+  drains any backlog on 10 s cycles (~0.3 req/s average). HTTP `429` includes `Retry-After`,
+  surfaced as `ApiError::RateLimited { retry_after, .. }` for decimal-seconds values (HTTP-date
+  values fall back to the 60 s default because WASM has no wall clock). A 429 sets the global
+  backoff `max(Retry-After or 60, 10)` clamped 5..=3600 s, sets `nextRefreshSeconds` to the
+  backoff, skips all API calls while backing off (cached rows + critical rate-limit notice are
+  shown), and keeps the affected base due so requests resume after the backoff.
 - **Permissions:** the connection needs read content capability and each database/data source
   must be shared with it (see above). Search 403, metadata 404, and query 404/403 are surfaced as
   clear errors (error view or per-base section error), never crashes.
@@ -362,26 +478,37 @@ calls only happen inside DevOsd.
 
 ## Verification status / unverified live items
 
-Unit/mock tests cover discovery pagination/filter parsing, permission/search errors, metadata
-parsing/caching, dynamic schema generation (including missing metadata fallbacks), sort/filter
-DSL and Notion query bodies, template/column rendering and truncation, refresh scheduling math
-and multi-section output. **Live Notion API calls and an isolated DevOsd end-to-end run were not
+Unit/mock tests cover discovery pagination/filter parsing, discovery pager resumption within the
+request budget, permission/search errors, metadata parsing/caching, dynamic schema generation
+(including missing metadata fallbacks), sort/filter DSL and Notion query bodies, template/column
+rendering and truncation, refresh scheduling math, multi-section output, per-cycle request budget
+(<=3 calls/cycle, deferred due bases, 10 s backlog), HTTP 429 `Retry-After` parsing/backoff
+(default/HTTP-date -> 60 s, min 10 s, max 3600 s, no API calls during backoff, resume after),
+cached rows on error/timeout/429, change markers (baseline, added/changed/removed diff, hold 2
+successful renders/expiry, freeze on errors/backoff, reappearing page, config-fingerprint reset,
+removed-row truncation/maxRows, deselect eviction) and the 60 KiB output budget with
+markers/removed rows. **Live Notion API calls and an isolated DevOsd end-to-end run were not
 executed in this environment** (no real token was used; real workspace data sources, live
-`/v1/search` data-source result shapes, and host-rendered dynamic settings UI remain VERIFIED
-only by unit/mock tests until the isolated DevOsd E2E step/n4). Notes for n3: per-base schedules
-and cached last successful pages plus query/error metadata are in `PluginState` /
-`BaseSchedule`; change markers and rate-limit-aware polling can build on them.
+`/v1/search` data-source result shapes, real Notion 429 headers, host-rendered dynamic settings
+UI, host-rendered `highlight` colors and the real host 60 s poll cadence remain VERIFIED only by
+unit/mock tests until the isolated DevOsd E2E step/n4). Notes for n4: all cache/state is
+in-memory on `PluginState` (connection, discovery + in-progress cursor, metadata, schedules with
+last pages/snapshot/markers, 429 backoff); live verification should cover a real worker
+restart (cache loss by design), host rendering of added/changed/removed markers, and the actual
+host clamp/honoring of `nextRefreshSeconds` (10 s backlog and 429 backoff).
 
 ## Layout
 
 - `src/lib.rs` — `#[devosd::plugin]` metadata/manifest, `fetch`, Connect/Test cache, discovery
-  cache, per-base scheduling and multi-section orchestration.
+  cache/progress, per-cycle request budget, global 429 backoff, per-base scheduling, cached
+  error/rate-limit rendering and multi-section orchestration.
 - `src/api.rs` — HTTP client wrapper, headers, URL/query building, search/query endpoints, error
-  mapping.
-- `src/discovery.rs` — `/v1/search` pagination/parsing, data source metadata parsing, query page
-  parsing.
+  mapping, `RequestBudget` and `rate_limit_backoff` helpers.
+- `src/discovery.rs` — `/v1/search` incremental pagination (`DiscoveryPager`) and parsing, data
+  source metadata parsing, query page parsing.
 - `src/tables.rs` — per-base settings parsing/clamps, dynamic `settingsSchema` builder,
-  template/columns rendering, sort/filter DSL, query planning, sections, scheduling math.
+  template/columns rendering, sort/filter DSL, query planning, sections, change-marker
+  snapshot/diff/hold state, scheduling math and output budget fit.
 - `src/flatten.rs` — property flattening and date/number/rich-text helpers.
 - `src/model.rs` — `UserMe` and `Page` models.
 - `devosd-plugin.json`, `plugin.wasm` — publishable plugin package at repo root.

@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 pub enum MockReply {
     Json(u16, Value),
     Status(u16, String),
+    /// HTTP response with one extra header (for example `Retry-After` on a 429).
+    JsonWithHeader(u16, Value, &'static str, &'static str),
     HostError(String, String),
 }
 
@@ -51,6 +53,15 @@ impl HttpTransport for ScriptedTransport {
                 headers: BTreeMap::new(),
                 body,
             }),
+            MockReply::JsonWithHeader(status, value, name, header_value) => {
+                let mut headers = BTreeMap::new();
+                headers.insert(name.to_string(), header_value.to_string());
+                Ok(HttpResponse {
+                    status,
+                    headers,
+                    body: value.to_string(),
+                })
+            }
             MockReply::HostError(code, message) => Err(Error::Host { code, message }),
         }
     }
