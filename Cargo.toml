@@ -1,0 +1,25 @@
+[package]
+name = "dev-osd-plugin-notion"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Notion WASM plugin for DevOsd (plugin model v2): Notion API client, property flattening and OSD tables"
+repository = "https://github.com/milanpasic92/dev-osd-plugin-notion"
+
+[lib]
+name = "dev_osd_plugin_notion"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Reproducibility: pin the SDK to an exact commit (no release tag exists yet).
+devosd = { package = "dev-osd-plugin-sdk", git = "https://github.com/milanpasic92/dev-osd-plugin-sdk", rev = "3f03bc3cb8b372209d39707a749b817ef7234560" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
