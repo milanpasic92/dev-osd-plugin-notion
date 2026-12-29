@@ -4,11 +4,11 @@
 use crate::discovery::{DataSourceMeta, DiscoveredBase, PropertyMeta};
 use crate::model::Page;
 use devosd::{
-    Context, Item, PluginOutput, Section, SelectOption, SettingField, SettingType, Summary, Tone,
-    View, MAX_SETTINGS_FIELDS,
+    Context, Highlight, Item, PluginOutput, Section, SelectOption, SettingField, SettingType,
+    Summary, Tone, View, MAX_SETTINGS_FIELDS,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Secret key of the Notion integration token (manifest + dynamic schema + settings input key).
 pub const TOKEN_SECRET_KEY: &str = "notion_token";
@@ -58,6 +58,14 @@ pub const MAX_LABEL_CHARS: usize = 120;
 pub const MAX_OPTION_CHARS: usize = 120;
 /// Maximum section title length (also enforced by the SDK/host).
 pub const MAX_SECTION_TITLE_CHARS: usize = 64;
+/// Number of successful renders a change marker (added/changed/removed) stays visible.
+pub const CHANGE_HOLD_CYCLES: u32 = 2;
+/// Hard host cap on rendered items per section.
+pub const MAX_SECTION_ROWS: usize = 64;
+/// Host cap on per-section error message length.
+pub const MAX_SECTION_ERROR_CHARS: usize = 240;
+/// Prefix of a transient removed-row marker item.
+pub const REMOVED_ROW_PREFIX: &str = "\u{2212} ";
 /// Per-base setting suffixes (after `base_<sanitized id>_`).
 pub const SUFFIX_TITLE: &str = "title";
 pub const SUFFIX_COLUMNS: &str = "columns";
@@ -146,6 +154,53 @@ pub struct QueryPlan {
     pub filter_properties: Vec<String>,
 }
 
+/// Kind of an active row change marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerKind {
+    /// Page id is not part of the previous snapshot (green).
+    Added,
+    /// Page id exists in both snapshots but its rendered row text changed (yellow).
+    Changed,
+    /// Page id was in the previous snapshot but disappeared (red transient row).
+    Removed,
+}
+
+/// One active per-row change marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowMarker {
+    /// Marker kind.
+    pub kind: MarkerKind,
+    /// Remaining successful fetches that still show this marker (decremented only on a
+    /// successful base query for the same baseline; frozen on errors/backoff/non-due cycles).
+    pub remaining: u32,
+    /// Last rendered text of a removed row (`kind == Removed`; `""` for other kinds).
+    pub removed_text: String,
+}
+
+/// Active change markers of one base (keyed by Notion page id).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BaseMarkers {
+    /// Page id -> active marker.
+    pub entries: BTreeMap<String, RowMarker>,
+}
+
+impl BaseMarkers {
+    /// Whether any marker is active (visible) in this state.
+    #[allow(dead_code)]
+    pub fn has_active(&self) -> bool {
+        self.entries.values().any(|marker| marker.remaining > 0)
+    }
+}
+
+/// Snapshot of the last successful rendered rows of one base (change-marker baseline).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowSnapshot {
+    /// Display/config fingerprint the baseline was captured with (any config change resets it).
+    pub config_fingerprint: u64,
+    /// Page id -> rendered row text at the last successful fetch.
+    pub rows: BTreeMap<String, String>,
+}
+
 /// Cached per-base refresh/query state (in plugin memory for the worker lifetime).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BaseSchedule {
@@ -155,7 +210,7 @@ pub struct BaseSchedule {
     pub elapsed_seconds: u64,
     /// Last error message (renders a section error until a successful query).
     pub last_error: Option<String>,
-    /// Last successful pages (rendered while the base is not due; also ready for n3 markers).
+    /// Last successful pages (rendered while the base is not due/backing off/erroring).
     pub last_pages: Option<Vec<Page>>,
     /// Fingerprint of query-affecting per-base settings at the last attempt.
     pub config_fingerprint: u64,
@@ -163,6 +218,10 @@ pub struct BaseSchedule {
     pub has_config_fingerprint: bool,
     /// Effective refresh interval at the last fetch (bounds virtual clock advance).
     pub refresh_seconds: u64,
+    /// Last successful rendered rows used as the change-marker baseline.
+    pub snapshot: Option<RowSnapshot>,
+    /// Active added/changed/removed row markers.
+    pub markers: BaseMarkers,
 }
 
 /// Returns the stable setting key for one per-base field.
@@ -1099,34 +1158,311 @@ fn row_summary(count: usize) -> String {
     }
 }
 
-fn rendered_items(config: &BaseConfig, meta: &DataSourceMeta, pages: &[Page]) -> Vec<Item> {
+/// Rendered rows `(page id, rendered text)` in Notion order, limited to `config.limit`.
+pub fn rendered_rows(
+    config: &BaseConfig,
+    meta: &DataSourceMeta,
+    pages: &[Page],
+) -> Vec<(String, String)> {
     let limit = config.limit as usize;
     pages
         .iter()
         .take(limit)
-        .map(|page| Item::new(render_row(page, meta, config)).id(page.id.clone()))
+        .map(|page| (page.id.clone(), render_row(page, meta, config)))
         .collect()
 }
 
+/// Full display/config fingerprint used to reset change-marker baselines whenever any per-base
+/// setting changes (title property, columns, template, sort, filter, limit, refresh, section
+/// title). Distinct from [`config_fingerprint`] (query-affecting settings only, used for
+/// scheduling): changing `_section`/`_refresh` does not force a query, but does reset markers so
+/// stale markers never survive a config change.
+pub fn marker_config_fingerprint(config: &BaseConfig) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fn update(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *hash ^= 0xff;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    update(&mut hash, config.id.as_bytes());
+    update(&mut hash, config.key_prefix.as_bytes());
+    update(&mut hash, config.title_property.as_bytes());
+    for column in &config.columns {
+        update(&mut hash, column.as_bytes());
+    }
+    update(&mut hash, config.template.as_bytes());
+    update(&mut hash, config.sort.as_bytes());
+    update(&mut hash, config.filter.as_bytes());
+    update(&mut hash, &config.limit.to_le_bytes());
+    update(&mut hash, &config.refresh_seconds.to_le_bytes());
+    update(&mut hash, config.section_title_setting.as_bytes());
+    hash
+}
+
+/// Clears cached snapshot/markers when the base's display/config fingerprint changed. Called on
+/// every render path so stale markers never survive a config change; the next successful query
+/// then establishes a fresh baseline (no markers for that refresh).
+pub fn reset_markers_if_config_changed(schedule: &mut BaseSchedule, config: &BaseConfig) {
+    let fingerprint = marker_config_fingerprint(config);
+    if schedule
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.config_fingerprint != fingerprint)
+    {
+        schedule.snapshot = None;
+        schedule.markers = BaseMarkers::default();
+    }
+}
+
+/// Applies the change-marker baseline/diff after a successful base query.
+///
+/// - First successful fetch or config-fingerprint change: establishes the baseline and clears
+///   all markers (no markers on a baseline refresh).
+/// - Otherwise diffs page ids/rendered row text against the previous snapshot:
+///   added ids -> `Added` (green), changed rendered text -> `Changed` (yellow), missing ids ->
+///   `Removed` (red transient row with the old rendered text). New/changed/removed markers get
+///   `remaining = CHANGE_HOLD_CYCLES`; unrelated active markers decrement by one successful
+///   fetch and expire at zero.
+pub fn apply_successful_rows(
+    schedule: &mut BaseSchedule,
+    config: &BaseConfig,
+    rows: &[(String, String)],
+) {
+    let fingerprint = marker_config_fingerprint(config);
+    let new_rows: BTreeMap<String, String> = rows.iter().cloned().collect();
+    let is_baseline = !schedule
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.config_fingerprint == fingerprint);
+    if is_baseline {
+        schedule.markers = BaseMarkers::default();
+        schedule.snapshot = Some(RowSnapshot {
+            config_fingerprint: fingerprint,
+            rows: new_rows,
+        });
+        return;
+    }
+
+    let previous_rows = schedule
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.rows.clone())
+        .unwrap_or_default();
+    let mut added = BTreeSet::new();
+    let mut changed = BTreeSet::new();
+    for (id, text) in &new_rows {
+        match previous_rows.get(id) {
+            None => {
+                added.insert(id.clone());
+            }
+            Some(old) if old != text => {
+                changed.insert(id.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    let mut removed = BTreeMap::new();
+    for (id, old_text) in &previous_rows {
+        if !new_rows.contains_key(id) {
+            removed.insert(id.clone(), old_text.clone());
+        }
+    }
+
+    let mut next = BTreeMap::new();
+    for (id, marker) in &schedule.markers.entries {
+        if marker.remaining == 0 {
+            continue;
+        }
+        if added.contains(id) || changed.contains(id) || removed.contains_key(id) {
+            // Re-detected below with a fresh hold counter.
+            continue;
+        }
+        let remaining = marker.remaining.saturating_sub(1);
+        if remaining > 0 {
+            let mut kept = marker.clone();
+            kept.remaining = remaining;
+            next.insert(id.clone(), kept);
+        }
+    }
+    for id in added {
+        next.insert(
+            id,
+            RowMarker {
+                kind: MarkerKind::Added,
+                remaining: CHANGE_HOLD_CYCLES,
+                removed_text: String::new(),
+            },
+        );
+    }
+    for id in changed {
+        next.insert(
+            id,
+            RowMarker {
+                kind: MarkerKind::Changed,
+                remaining: CHANGE_HOLD_CYCLES,
+                removed_text: String::new(),
+            },
+        );
+    }
+    for (id, old_text) in removed {
+        next.insert(
+            id,
+            RowMarker {
+                kind: MarkerKind::Removed,
+                remaining: CHANGE_HOLD_CYCLES,
+                removed_text: truncate_chars(&old_text, ROW_MAX_CHARS),
+            },
+        );
+    }
+    schedule.markers = BaseMarkers { entries: next };
+    schedule.snapshot = Some(RowSnapshot {
+        config_fingerprint: fingerprint,
+        rows: new_rows,
+    });
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MarkerCounts {
+    added: usize,
+    changed: usize,
+    removed: usize,
+}
+
+impl MarkerCounts {
+    fn total(self) -> usize {
+        self.added + self.changed + self.removed
+    }
+}
+
+fn marker_summary(row_count: usize, counts: MarkerCounts) -> String {
+    let base = row_summary(row_count);
+    let text = if counts.total() > 0 {
+        format!(
+            "{base} · +{} ~{} \u{2212}{}",
+            counts.added, counts.changed, counts.removed
+        )
+    } else {
+        base
+    };
+    truncate_chars(&text, ROW_MAX_CHARS)
+}
+
+fn rendered_items_with_markers(
+    config: &BaseConfig,
+    meta: &DataSourceMeta,
+    pages: &[Page],
+    markers: &BaseMarkers,
+) -> (Vec<Item>, usize, u32, MarkerCounts) {
+    let rows = rendered_rows(config, meta, pages);
+    let row_count = rows.len();
+    let mut counts = MarkerCounts::default();
+    let mut items = Vec::with_capacity(rows.len());
+    for (id, text) in rows {
+        let mut item = Item::new(text).id(id.clone());
+        if let Some(marker) = markers.entries.get(&id) {
+            if marker.remaining > 0 {
+                match marker.kind {
+                    MarkerKind::Added => {
+                        item = item.changed(true).highlight(Highlight::Ok);
+                        counts.added += 1;
+                    }
+                    MarkerKind::Changed => {
+                        item = item.changed(true).highlight(Highlight::Warn);
+                        counts.changed += 1;
+                    }
+                    MarkerKind::Removed => {}
+                }
+            }
+        }
+        items.push(item);
+    }
+
+    let active_removed: Vec<(&String, &RowMarker)> = markers
+        .entries
+        .iter()
+        .filter(|(_, marker)| marker.kind == MarkerKind::Removed && marker.remaining > 0)
+        .collect();
+    let max_rows = (config.limit as usize + active_removed.len()).clamp(1, MAX_SECTION_ROWS);
+    for (id, marker) in active_removed {
+        if items.len() >= max_rows {
+            break;
+        }
+        let text = format!("{REMOVED_ROW_PREFIX}{}", marker.removed_text);
+        let text = truncate_with_ellipsis(&collapse_whitespace(&text), ROW_MAX_CHARS);
+        items.push(
+            Item::new(text)
+                .id(id.clone())
+                .changed(true)
+                .highlight(Highlight::Crit),
+        );
+        counts.removed += 1;
+    }
+    (items, row_count, max_rows as u32, counts)
+}
+
 /// Builds a successful section for a base (one section per selected base).
+#[allow(dead_code)]
 pub fn success_section(
     config: &BaseConfig,
     meta: &DataSourceMeta,
     pages: &[Page],
     discovered_title: &str,
 ) -> Section {
+    success_section_with_markers(
+        config,
+        meta,
+        pages,
+        discovered_title,
+        &BaseMarkers::default(),
+    )
+}
+
+/// Builds a successful section for a base, applying active change markers, transient removed
+/// rows, the `maxRows` increase for removed rows and the change-count summary suffix.
+pub fn success_section_with_markers(
+    config: &BaseConfig,
+    meta: &DataSourceMeta,
+    pages: &[Page],
+    discovered_title: &str,
+    markers: &BaseMarkers,
+) -> Section {
     let title = resolved_section_title(config, discovered_title, Some(meta));
-    let items = rendered_items(config, meta, pages);
-    let summary = row_summary(items.len());
+    let (items, row_count, max_rows, counts) =
+        rendered_items_with_markers(config, meta, pages, markers);
+    let summary = marker_summary(row_count, counts);
     Section::new(title)
         .with_id(section_id_for_base(&config.id))
-        .with_max_rows(config.limit as u32)
+        .with_max_rows(max_rows)
         .with_summary_item(Summary::with_tone(summary, Tone::Neutral))
+        .with_items(items)
+}
+
+/// Builds a section that keeps cached rows with a critical summary notice (stale/rate-limited).
+pub fn cached_notice_section_with_markers(
+    config: &BaseConfig,
+    meta: &DataSourceMeta,
+    pages: &[Page],
+    discovered_title: &str,
+    markers: &BaseMarkers,
+    notice: impl Into<String>,
+) -> Section {
+    let title = resolved_section_title(config, discovered_title, Some(meta));
+    let (items, _row_count, max_rows, _counts) =
+        rendered_items_with_markers(config, meta, pages, markers);
+    let summary = truncate_chars(&notice.into(), ROW_MAX_CHARS);
+    Section::new(title)
+        .with_id(section_id_for_base(&config.id))
+        .with_max_rows(max_rows)
+        .with_summary_item(Summary::with_tone(summary, Tone::Crit))
         .with_items(items)
 }
 
 /// Builds a section that keeps the last successful cached rows but shows a critical summary
 /// notice for a failed update (used when a due refresh fails while cached rows exist).
+#[allow(dead_code)]
 pub fn stale_error_section(
     config: &BaseConfig,
     meta: &DataSourceMeta,
@@ -1134,14 +1470,50 @@ pub fn stale_error_section(
     discovered_title: &str,
     message: &str,
 ) -> Section {
-    let title = resolved_section_title(config, discovered_title, Some(meta));
-    let items = rendered_items(config, meta, pages);
-    let summary = truncate_chars(&format!("Update failed: {message}"), ROW_MAX_CHARS);
+    stale_error_section_with_markers(
+        config,
+        meta,
+        pages,
+        discovered_title,
+        message,
+        &BaseMarkers::default(),
+    )
+}
+
+/// Same as [`stale_error_section`], applying active change markers to the cached rows.
+pub fn stale_error_section_with_markers(
+    config: &BaseConfig,
+    meta: &DataSourceMeta,
+    pages: &[Page],
+    discovered_title: &str,
+    message: &str,
+    markers: &BaseMarkers,
+) -> Section {
+    cached_notice_section_with_markers(
+        config,
+        meta,
+        pages,
+        discovered_title,
+        markers,
+        format!("Update failed: {message}"),
+    )
+}
+
+/// Section shown for a due base deferred by the per-cycle request budget when no cached rows
+/// are available yet (not an error: the backlog finishes on the short 10 s refresh cadence).
+pub fn pending_section(
+    config: &BaseConfig,
+    discovered_title: &str,
+    meta: Option<&DataSourceMeta>,
+) -> Section {
+    let title = resolved_section_title(config, discovered_title, meta);
     Section::new(title)
         .with_id(section_id_for_base(&config.id))
         .with_max_rows(config.limit as u32)
-        .with_summary_item(Summary::with_tone(summary, Tone::Crit))
-        .with_items(items)
+        .with_summary_item(Summary::with_tone(
+            "Queued — request budget reached; refreshing shortly",
+            Tone::Neutral,
+        ))
 }
 
 /// Builds a per-base error section (other bases still render).
@@ -1152,6 +1524,7 @@ pub fn error_section(
     message: impl Into<String>,
 ) -> Section {
     let title = resolved_section_title(config, discovered_title, meta);
+    let message = truncate_chars(&message.into(), MAX_SECTION_ERROR_CHARS);
     Section::from_error(title, message)
         .with_id(section_id_for_base(&config.id))
         .with_max_rows(config.limit as u32)
@@ -2249,6 +2622,265 @@ mod tests {
         assert_eq!(value["sections"][0]["summary"]["tone"], "crit");
         assert_eq!(value["sections"][0]["items"].as_array().unwrap().len(), 1);
         assert!(value["sections"][0].get("error").is_none());
+    }
+
+    fn named_page(id: &str, title: &str) -> Page {
+        page_from_value(json!({
+            "object": "page",
+            "id": id,
+            "properties": {
+                "Name": { "type": "title", "title": [ { "plain_text": title } ] }
+            }
+        }))
+    }
+
+    #[test]
+    fn change_markers_baseline_add_change_remove_hold_and_expiry() {
+        let meta = meta();
+        let cfg = config("ds-1");
+        let mut schedule = BaseSchedule::default();
+        let pages1 = vec![named_page("p1", "Alpha"), named_page("p2", "Beta")];
+        let rows1 = rendered_rows(&cfg, &meta, &pages1);
+        apply_successful_rows(&mut schedule, &cfg, &rows1);
+        assert!(schedule.snapshot.is_some());
+        assert!(schedule.markers.entries.is_empty());
+        assert!(!schedule.markers.has_active());
+        let baseline = success_section_with_markers(
+            &cfg,
+            &meta,
+            &pages1,
+            "Tasks",
+            &schedule.markers,
+        );
+        assert_eq!(baseline.items.len(), 2);
+        assert!(baseline.items.iter().all(|item| !item.changed));
+        assert!(baseline
+            .items
+            .iter()
+            .all(|item| item.highlight == devosd::Highlight::None));
+        assert_eq!(
+            baseline.summary.as_ref().map(|summary| summary.text.as_str()),
+            Some("2 rows")
+        );
+
+        // p1 changed, p2 removed, p3 added.
+        let pages2 = vec![named_page("p1", "Alpha2"), named_page("p3", "Gamma")];
+        let rows2 = rendered_rows(&cfg, &meta, &pages2);
+        apply_successful_rows(&mut schedule, &cfg, &rows2);
+        assert_eq!(
+            schedule.markers.entries.get("p1").map(|marker| (marker.kind, marker.remaining)),
+            Some((MarkerKind::Changed, CHANGE_HOLD_CYCLES))
+        );
+        assert_eq!(
+            schedule.markers.entries.get("p3").map(|marker| (marker.kind, marker.remaining)),
+            Some((MarkerKind::Added, CHANGE_HOLD_CYCLES))
+        );
+        assert_eq!(
+            schedule.markers.entries.get("p2").map(|marker| (marker.kind, marker.remaining)),
+            Some((MarkerKind::Removed, CHANGE_HOLD_CYCLES))
+        );
+        assert_eq!(schedule.markers.entries["p2"].removed_text, "Beta");
+
+        let section = success_section_with_markers(&cfg, &meta, &pages2, "Tasks", &schedule.markers);
+        assert_eq!(section.max_rows, Some(6), "limit 5 + 1 active removed row");
+        assert_eq!(section.items.len(), 3);
+        assert_eq!(section.items[0].id.as_deref(), Some("p1"));
+        assert_eq!(section.items[0].text, "Alpha2");
+        assert!(section.items[0].changed);
+        assert_eq!(section.items[0].highlight, devosd::Highlight::Warn);
+        assert_eq!(section.items[1].id.as_deref(), Some("p3"));
+        assert!(section.items[1].changed);
+        assert_eq!(section.items[1].highlight, devosd::Highlight::Ok);
+        assert_eq!(section.items[2].id.as_deref(), Some("p2"));
+        assert_eq!(section.items[2].text, "\u{2212} Beta");
+        assert!(section.items[2].changed);
+        assert_eq!(section.items[2].highlight, devosd::Highlight::Crit);
+        let summary = section.summary.as_ref().unwrap();
+        assert_eq!(summary.text, "2 rows · +1 ~1 \u{2212}1");
+        assert_eq!(summary.tone, Tone::Neutral);
+
+        // Second successful render without changes: markers still visible (hold 2 -> 1).
+        apply_successful_rows(&mut schedule, &cfg, &rows2);
+        assert!(schedule
+            .markers
+            .entries
+            .values()
+            .all(|marker| marker.remaining == 1));
+        let held = success_section_with_markers(&cfg, &meta, &pages2, "Tasks", &schedule.markers);
+        assert!(held.items.iter().any(|item| item.id.as_deref() == Some("p2")));
+        assert_eq!(held.summary.as_ref().unwrap().text, "2 rows · +1 ~1 \u{2212}1");
+
+        // Third successful render: markers expire.
+        apply_successful_rows(&mut schedule, &cfg, &rows2);
+        assert!(schedule.markers.entries.is_empty());
+        let expired = success_section_with_markers(&cfg, &meta, &pages2, "Tasks", &schedule.markers);
+        assert_eq!(expired.max_rows, Some(5));
+        assert_eq!(expired.items.len(), 2);
+        assert!(expired.items.iter().all(|item| !item.changed));
+        assert_eq!(
+            expired.summary.as_ref().map(|summary| summary.text.as_str()),
+            Some("2 rows")
+        );
+
+        // A previously removed page reappearing is marked as added normally.
+        let pages3 = vec![
+            named_page("p1", "Alpha2"),
+            named_page("p2", "Beta"),
+            named_page("p3", "Gamma"),
+        ];
+        let rows3 = rendered_rows(&cfg, &meta, &pages3);
+        apply_successful_rows(&mut schedule, &cfg, &rows3);
+        assert_eq!(
+            schedule.markers.entries.get("p2").map(|marker| (marker.kind, marker.remaining)),
+            Some((MarkerKind::Added, CHANGE_HOLD_CYCLES))
+        );
+        let reappeared =
+            success_section_with_markers(&cfg, &meta, &pages3, "Tasks", &schedule.markers);
+        assert_eq!(reappeared.items.len(), 3);
+        assert_eq!(reappeared.items[1].id.as_deref(), Some("p2"));
+        assert!(reappeared.items[1].changed);
+        assert_eq!(reappeared.items[1].highlight, devosd::Highlight::Ok);
+        assert_eq!(
+            reappeared.summary.as_ref().unwrap().text,
+            "3 rows · +1 ~0 \u{2212}0"
+        );
+    }
+
+    #[test]
+    fn marker_baseline_resets_on_config_fingerprint_change() {
+        let meta = meta();
+        let cfg = config("ds-1");
+        let mut schedule = BaseSchedule::default();
+        let pages1 = vec![named_page("p1", "Alpha"), named_page("p2", "Beta")];
+        let rows1 = rendered_rows(&cfg, &meta, &pages1);
+        apply_successful_rows(&mut schedule, &cfg, &rows1);
+
+        let pages2 = vec![named_page("p1", "Alpha2"), named_page("p2", "Beta")];
+        let rows2 = rendered_rows(&cfg, &meta, &pages2);
+        apply_successful_rows(&mut schedule, &cfg, &rows2);
+        assert!(schedule.markers.has_active());
+
+        // Section title and refresh changes do not affect query scheduling but do change the
+        // marker baseline fingerprint.
+        let fingerprint = marker_config_fingerprint(&cfg);
+        let mut section_changed = cfg.clone();
+        section_changed.section_title_setting = "Renamed".to_string();
+        assert_eq!(config_fingerprint(&section_changed), config_fingerprint(&cfg));
+        assert_ne!(marker_config_fingerprint(&section_changed), fingerprint);
+        let mut refresh_changed = cfg.clone();
+        refresh_changed.refresh_seconds = 300;
+        assert_ne!(marker_config_fingerprint(&refresh_changed), fingerprint);
+
+        // reset on cached render clears snapshot/markers without a fetch.
+        let mut reset_schedule = schedule.clone();
+        reset_markers_if_config_changed(&mut reset_schedule, &section_changed);
+        assert!(reset_schedule.snapshot.is_none());
+        assert!(reset_schedule.markers.entries.is_empty());
+
+        // Next successful fetch with the changed config establishes a fresh baseline with no
+        // markers, even though rendered text differs from the old baseline.
+        let pages3 = vec![named_page("p1", "Alpha2!"), named_page("p2", "Beta!")];
+        let rows3 = rendered_rows(&section_changed, &meta, &pages3);
+        apply_successful_rows(&mut schedule, &section_changed, &rows3);
+        assert!(schedule.markers.entries.is_empty());
+        assert_eq!(
+            schedule
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.config_fingerprint),
+            Some(marker_config_fingerprint(&section_changed))
+        );
+        let section = success_section_with_markers(
+            &section_changed,
+            &meta,
+            &pages3,
+            "Tasks",
+            &schedule.markers,
+        );
+        assert!(section.items.iter().all(|item| !item.changed));
+        assert_eq!(
+            section.summary.as_ref().map(|summary| summary.text.as_str()),
+            Some("2 rows")
+        );
+
+        // Template/columns/limit (query-affecting) changes reset too.
+        let mut template_changed = cfg.clone();
+        template_changed.template = "{title}!".to_string();
+        assert_ne!(marker_config_fingerprint(&template_changed), fingerprint);
+    }
+
+    #[test]
+    fn removed_marker_rows_are_prefixed_truncated_and_respect_max_rows_clamp() {
+        let meta = meta();
+        let mut cfg = config("ds-1");
+        cfg.limit = 50;
+        let pages: Vec<Page> = (0..50)
+            .map(|index| named_page(&format!("row-{index:02}"), &format!("Row {index:02}")))
+            .collect();
+        let mut markers = BaseMarkers::default();
+        // 20 removed rows with long old text: 50 real rows + 14 fit in the 64 hard cap.
+        for index in 0..20 {
+            markers.entries.insert(
+                format!("gone-{index:02}"),
+                RowMarker {
+                    kind: MarkerKind::Removed,
+                    remaining: 2,
+                    removed_text: "x".repeat(ROW_MAX_CHARS),
+                },
+            );
+        }
+        let section =
+            success_section_with_markers(&cfg, &meta, &pages, "Tasks", &markers);
+        assert_eq!(section.max_rows, Some(64));
+        assert_eq!(section.items.len(), 64);
+        let removed: Vec<_> = section
+            .items
+            .iter()
+            .filter(|item| item.id.as_deref().is_some_and(|id| id.starts_with("gone-")))
+            .collect();
+        assert_eq!(removed.len(), 14, "items capped at 64 after 50 real rows");
+        for item in &removed {
+            assert!(item.text.starts_with("\u{2212} "));
+            assert_eq!(item.text.chars().count(), ROW_MAX_CHARS);
+            assert!(item.text.ends_with('…'));
+            assert!(item.changed);
+            assert_eq!(item.highlight, devosd::Highlight::Crit);
+        }
+        let summary = section.summary.as_ref().unwrap().text.clone();
+        assert!(summary.starts_with("50 rows · +0 ~0 \u{2212}"));
+        assert!(summary.chars().count() <= ROW_MAX_CHARS);
+    }
+
+    #[test]
+    fn cached_notice_section_keeps_markers_and_crit_summary() {
+        let meta = meta();
+        let cfg = config("ds-1");
+        let pages = vec![named_page("p1", "Alpha")];
+        let mut markers = BaseMarkers::default();
+        markers.entries.insert(
+            "p1".to_string(),
+            RowMarker {
+                kind: MarkerKind::Added,
+                remaining: 2,
+                removed_text: String::new(),
+            },
+        );
+        let section = cached_notice_section_with_markers(
+            &cfg,
+            &meta,
+            &pages,
+            "Tasks",
+            &markers,
+            "Rate limited — cached rows (retry in 20s)",
+        );
+        assert!(section.error.is_none());
+        assert_eq!(section.items.len(), 1);
+        assert!(section.items[0].changed);
+        assert_eq!(section.items[0].highlight, devosd::Highlight::Ok);
+        let summary = section.summary.as_ref().unwrap();
+        assert_eq!(summary.tone, Tone::Crit);
+        assert_eq!(summary.text, "Rate limited — cached rows (retry in 20s)");
+        assert!(summary.text.chars().count() <= ROW_MAX_CHARS);
     }
 
     #[test]
