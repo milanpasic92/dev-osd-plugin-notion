@@ -1,0 +1,34 @@
+{
+  "apiVersion": "^2.0.0",
+  "author": "milanpasic92",
+  "capabilities": {
+    "http": [
+      "api.notion.com"
+    ],
+    "secrets": [
+      "notion_token"
+    ]
+  },
+  "description": "Notion integration for DevOsd: validates your Internal Integration Token and lays the groundwork for Notion database tables in the OSD.",
+  "entry": "plugin.wasm",
+  "homepage": "https://github.com/milanpasic92/dev-osd-plugin-notion",
+  "id": "notion",
+  "license": "MIT",
+  "name": "Notion",
+  "runtime": "wasm",
+  "section": {
+    "maxRows": 12,
+    "title": "Notion"
+  },
+  "settings": [
+    {
+      "description": "Stored in Windows Credential Manager (never in config.json or logs). Databases and pages must be shared with the integration (Notion page menu -> Connections -> Connect to).",
+      "key": "notion_token",
+      "label": "Notion Integration Token",
+      "placeholder": "ntn_...",
+      "required": true,
+      "type": "secret"
+    }
+  ],
+  "version": "0.1.0"
+}
