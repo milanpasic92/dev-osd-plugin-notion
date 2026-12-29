@@ -36,9 +36,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use tables::{
     BaseConfig, BaseSchedule, DEFAULT_REFRESH_SECONDS, MAX_SELECTED_BASES, SELECTED_BASES_KEY,
-    TOKEN_SECRET_KEY, advance_elapsed, build_query_plan, build_settings_schema,
-    config_fingerprint, error_section, is_base_due, next_refresh_seconds, parse_base_config,
-    select_bases, success_section, token_field,
+    TOKEN_SECRET_KEY, advance_elapsed_clamped, build_query_plan, build_settings_schema,
+    config_fingerprint, error_section, fit_output_budget, is_base_due, next_refresh_seconds,
+    parse_base_config, select_bases, stale_error_section, success_section, token_field,
 };
 
 pub use api::{
@@ -229,6 +229,22 @@ fn run_fetch_with<T: HttpTransport>(
     transport: &T,
     state: &mut PluginState,
 ) -> PluginOutput {
+    let preferred_options: Vec<String> = ctx
+        .string_list(SELECTED_BASES_KEY)
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    let output = run_fetch_with_inner(token, ctx, transport, state);
+    fit_output_budget(output, &preferred_options)
+}
+
+fn run_fetch_with_inner<T: HttpTransport>(
+    token: &str,
+    ctx: &Context,
+    transport: &T,
+    state: &mut PluginState,
+) -> PluginOutput {
     let fingerprint = token_fingerprint(token);
     state.cycles = state.cycles.wrapping_add(1);
 
@@ -241,11 +257,12 @@ fn run_fetch_with<T: HttpTransport>(
         state.last_interval_seconds = 0;
     }
 
-    // Advance the virtual clock by the interval we scheduled on the previous fetch.
+    // Advance the virtual clock by the interval we scheduled on the previous fetch, clamped per
+    // base to its refresh interval to bound distortion from immediate host refreshes.
     let elapsed_step = state.last_interval_seconds;
     if elapsed_step > 0 {
         for schedule in state.schedules.values_mut() {
-            advance_elapsed(schedule, elapsed_step);
+            advance_elapsed_clamped(schedule, elapsed_step);
         }
     }
 
@@ -413,8 +430,9 @@ fn run_fetch_with<T: HttpTransport>(
         .map(|cache| cache.entries.clone())
         .unwrap_or_default();
 
-    // Drop cached query state for bases that are no longer selected.
+    // Drop cached query state and metadata for bases that are no longer selected.
     state.schedules.retain(|id, _| selected_ids.contains(id));
+    state.metadata.retain(|id, _| selected_ids.contains(id));
 
     if selected.is_empty() {
         let schema = build_settings_schema(&entries, &[], &state.metadata);
@@ -432,56 +450,63 @@ fn run_fetch_with<T: HttpTransport>(
         let discovered_title = discovered_title_for(&entries, &base.id);
         let config = parse_base_config(ctx, base);
         let fingerprint_for_base = config_fingerprint(&config);
-        let due = is_base_due(state.schedules.get(&base.id), &config);
+        let existing_schedule = state.schedules.get(&base.id).cloned();
+        let due = is_base_due(existing_schedule.as_ref(), &config);
         configs.push(config.clone());
 
         if !due {
-            let meta_opt = state.metadata.get(&base.id).cloned();
-            let schedule = state.schedules.get(&base.id);
-            let section = match (meta_opt, schedule) {
-                (Some(meta), Some(schedule)) => match (&schedule.last_error, &schedule.last_pages) {
-                    (Some(message), _) => {
+            // Invariant: `is_base_due(None)` is true, so a non-due base always has a schedule.
+            let schedule =
+                existing_schedule.expect("non-due base always has schedule state");
+            let section = match state.metadata.get(&base.id).cloned() {
+                Some(meta) => match (&schedule.last_error, &schedule.last_pages) {
+                    (Some(message), Some(pages)) => stale_error_section(
+                        &config,
+                        &meta,
+                        pages,
+                        &discovered_title,
+                        message,
+                    ),
+                    (Some(message), None) => {
                         error_section(&config, &discovered_title, Some(&meta), message.clone())
                     }
                     (None, Some(pages)) => {
                         success_section(&config, &meta, pages, &discovered_title)
                     }
-                    (None, None) => error_section(
-                        &config,
-                        &discovered_title,
-                        Some(&meta),
-                        "No cached Notion rows are available yet.",
-                    ),
+                    (None, None) => {
+                        debug_assert!(
+                            false,
+                            "non-due base must have cached rows or a cached error"
+                        );
+                        error_section(
+                            &config,
+                            &discovered_title,
+                            Some(&meta),
+                            "No cached Notion rows are available yet.",
+                        )
+                    }
                 },
-                (Some(meta), None) => error_section(
-                    &config,
-                    &discovered_title,
-                    Some(&meta),
-                    "No cached Notion rows are available yet.",
-                ),
-                (None, Some(schedule)) => {
+                None => {
                     let message = schedule
                         .last_error
                         .clone()
                         .unwrap_or_else(|| "Notion database metadata is not available.".to_string());
                     error_section(&config, &discovered_title, None, message)
                 }
-                (None, None) => error_section(
-                    &config,
-                    &discovered_title,
-                    None,
-                    "Notion database metadata is not available.",
-                ),
             };
+            let mut updated_schedule = schedule;
+            updated_schedule.refresh_seconds = config.refresh_seconds;
+            state.schedules.insert(base.id.clone(), updated_schedule);
             sections.push(section);
             continue;
         }
 
-        let mut schedule = state.schedules.get(&base.id).cloned().unwrap_or_default();
+        let mut schedule = existing_schedule.unwrap_or_default();
         schedule.fetched_once = true;
         schedule.elapsed_seconds = 0;
         schedule.config_fingerprint = fingerprint_for_base;
         schedule.has_config_fingerprint = true;
+        schedule.refresh_seconds = config.refresh_seconds;
 
         let meta_result = match state.metadata.get(&base.id).cloned() {
             Some(meta) => Ok(meta),
@@ -495,7 +520,6 @@ fn run_fetch_with<T: HttpTransport>(
                     &format!("Notion base {}: {message}", base.id),
                 );
                 schedule.last_error = Some(message.clone());
-                schedule.last_pages = None;
                 error_section(&config, &discovered_title, None, message)
             }
             Ok(meta) => match build_query_plan(&config, &meta) {
@@ -505,8 +529,21 @@ fn run_fetch_with<T: HttpTransport>(
                         &format!("Notion base {}: {message}", base.id),
                     );
                     schedule.last_error = Some(message.clone());
-                    schedule.last_pages = None;
-                    error_section(&config, &discovered_title, Some(&meta), message)
+                    match &schedule.last_pages {
+                        Some(pages) => stale_error_section(
+                            &config,
+                            &meta,
+                            pages,
+                            &discovered_title,
+                            &message,
+                        ),
+                        None => error_section(
+                            &config,
+                            &discovered_title,
+                            Some(&meta),
+                            message,
+                        ),
+                    }
                 }
                 Ok(plan) => {
                     let params: Vec<(&str, &str)> = plan
@@ -532,13 +569,21 @@ fn run_fetch_with<T: HttpTransport>(
                                     &format!("Notion base {}: {message}", base.id),
                                 );
                                 schedule.last_error = Some(message.clone());
-                                schedule.last_pages = None;
-                                error_section(
-                                    &config,
-                                    &discovered_title,
-                                    Some(&meta),
-                                    message,
-                                )
+                                match &schedule.last_pages {
+                                    Some(pages) => stale_error_section(
+                                        &config,
+                                        &meta,
+                                        pages,
+                                        &discovered_title,
+                                        &message,
+                                    ),
+                                    None => error_section(
+                                        &config,
+                                        &discovered_title,
+                                        Some(&meta),
+                                        message,
+                                    ),
+                                }
                             }
                         },
                         Err(error) => {
@@ -548,8 +593,21 @@ fn run_fetch_with<T: HttpTransport>(
                                 &format!("Notion base {}: {message}", base.id),
                             );
                             schedule.last_error = Some(message.clone());
-                            schedule.last_pages = None;
-                            error_section(&config, &discovered_title, Some(&meta), message)
+                            match &schedule.last_pages {
+                                Some(pages) => stale_error_section(
+                                    &config,
+                                    &meta,
+                                    pages,
+                                    &discovered_title,
+                                    &message,
+                                ),
+                                None => error_section(
+                                    &config,
+                                    &discovered_title,
+                                    Some(&meta),
+                                    message,
+                                ),
+                            }
                         }
                     }
                 }
@@ -609,7 +667,7 @@ fn fetch(ctx: &Context) -> Result<PluginOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tables::base_field_key;
+    use crate::tables::{HOST_OUTPUT_LIMIT_BYTES, OUTPUT_BUDGET_BYTES, base_field_key};
     use crate::test_support::{MockReply, ScriptedTransport, request_json};
     use serde_json::{Map, Value, json};
 
@@ -1136,6 +1194,8 @@ mod tests {
         let output = run_fetch_with("token", &ctx, &first, &mut state);
         assert_eq!(output.next_refresh_seconds, Some(60));
         assert_eq!(first.requests().len(), 4);
+        assert_eq!(state.schedules.get("ds-1").unwrap().refresh_seconds, 60);
+        assert_eq!(state.schedules.get("ds-2").unwrap().refresh_seconds, 300);
 
         // After 60 virtual seconds only ds-1 (refresh 60) is due; ds-2 renders cached pages.
         let second = ScriptedTransport::new(vec![query_ok(vec![page_json(
@@ -1373,5 +1433,360 @@ mod tests {
         let value = output_json(&output);
         assert!(value.get("view").is_none());
         assert!(value["sections"][0]["error"].is_string());
+    }
+
+    #[test]
+    fn query_failure_keeps_cached_rows_with_crit_summary() {
+        let mut state = PluginState::default();
+        let ctx = context(json!({ "selected_bases": ["ds-1"] }));
+        let first = ScriptedTransport::new(vec![
+            users_me_ok(),
+            search_ok(vec![ds_entry("ds-1", "Tasks", true)]),
+            query_ok(vec![page_json("p1", "Cached row", Some("Done"), None)]),
+        ]);
+        let output = run_fetch_with("token", &ctx, &first, &mut state);
+        let sections = output.sections.as_ref().unwrap();
+        assert_eq!(sections[0].items[0].text, "Cached row Done");
+
+        let second = ScriptedTransport::new(vec![MockReply::Json(
+            500,
+            json!({
+                "object": "error",
+                "status": 500,
+                "code": "internal_server_error",
+                "message": "boom"
+            }),
+        )]);
+        let output = run_fetch_with("token", &ctx, &second, &mut state);
+        assert_eq!(second.requests().len(), 1, "only the due query is re-run");
+        let sections = output.sections.as_ref().unwrap();
+        assert!(sections[0].error.is_none());
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].id.as_deref(), Some("p1"));
+        assert_eq!(sections[0].items[0].text, "Cached row Done");
+        let summary = sections[0].summary.as_ref().unwrap();
+        assert_eq!(summary.tone, Tone::Crit);
+        assert!(summary.text.starts_with("Update failed:"));
+        assert!(summary.text.contains("HTTP 500"));
+        let schedule = state.schedules.get("ds-1").unwrap();
+        assert!(schedule.last_pages.is_some());
+        assert!(schedule.last_error.is_some());
+
+        let value = output_json(&output);
+        assert!(value.get("view").is_none());
+        assert_eq!(value["sections"][0]["summary"]["tone"], "crit");
+        assert!(value["sections"][0].get("error").is_none());
+        assert_eq!(value["sections"][0]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn non_due_cached_error_renders_cached_rows_and_skips_http() {
+        let ctx = context(json!({
+            "selected_bases": ["ds-1"],
+            base_field_key("ds-1", "refresh"): 300
+        }));
+        let (selected, _) = select_bases(&["ds-1".to_string()], MAX_SELECTED_BASES);
+        let config = parse_base_config(&ctx, &selected[0]);
+        let config_fp = config_fingerprint(&config);
+        let meta = parse_data_source_meta(
+            "ds-1",
+            &ds_entry("ds-1", "Tasks", true),
+        )
+        .unwrap();
+        let token = "token";
+        let token_fp = token_fingerprint(token);
+        let mut state = PluginState::default();
+        state.token_fingerprint = Some(token_fp);
+        state.connection = Some(CachedConnection {
+            token_fingerprint: token_fp,
+            state: ConnectionState::Connected { user: bot_user() },
+        });
+        state.discovery = Some(DiscoveryCache {
+            token_fingerprint: token_fp,
+            entries: vec![NotionDiscoveredBase {
+                id: "ds-1".to_string(),
+                title: "Tasks".to_string(),
+                ..Default::default()
+            }],
+            fetched_cycle: 1,
+        });
+        state.cycles = 1;
+        state.metadata.insert("ds-1".to_string(), meta);
+        state.schedules.insert(
+            "ds-1".to_string(),
+            BaseSchedule {
+                fetched_once: true,
+                elapsed_seconds: 60,
+                last_error: Some("Could not query Notion data source: HTTP 503".to_string()),
+                last_pages: Some(vec![
+                    Page::from_value(&page_json("p-cached", "Cached non-due", None, None)).unwrap(),
+                ]),
+                config_fingerprint: config_fp,
+                has_config_fingerprint: true,
+                refresh_seconds: 300,
+            },
+        );
+        let transport = ScriptedTransport::new(Vec::new());
+        let output = run_fetch_with(token, &ctx, &transport, &mut state);
+        assert!(transport.requests().is_empty(), "non-due base must use cache only");
+        let sections = output.sections.as_ref().unwrap();
+        assert!(sections[0].error.is_none());
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].text, "Cached non-due");
+        let summary = sections[0].summary.as_ref().unwrap();
+        assert_eq!(summary.tone, Tone::Crit);
+        assert!(summary.text.starts_with("Update failed:"));
+        assert!(summary.text.contains("HTTP 503"));
+        assert_eq!(state.schedules.get("ds-1").unwrap().refresh_seconds, 300);
+    }
+
+    #[test]
+    fn discovery_failure_with_cache_keeps_list_and_retries_later() {
+        let mut state = PluginState::default();
+        let ctx = context(json!({}));
+        let first = ScriptedTransport::new(vec![
+            users_me_ok(),
+            search_ok(vec![ds_entry("ds-1", "Tasks", false)]),
+        ]);
+        let first_output = run_fetch_with("token", &ctx, &first, &mut state);
+        let schema = first_output.settings_schema.as_ref().unwrap();
+        assert_eq!(
+            schema
+                .iter()
+                .find(|field| field.key == "selected_bases")
+                .unwrap()
+                .options
+                .as_ref()
+                .unwrap()[0]
+                .value,
+            "ds-1"
+        );
+
+        for _ in 0..14 {
+            let transport = ScriptedTransport::new(Vec::new());
+            let _ = run_fetch_with("token", &ctx, &transport, &mut state);
+            assert!(transport.requests().is_empty());
+        }
+
+        // Cycle 16: discovery refresh fails; cached list is kept and no error view is shown.
+        let failure = ScriptedTransport::new(vec![MockReply::Json(
+            500,
+            json!({
+                "object": "error",
+                "status": 500,
+                "code": "internal_server_error",
+                "message": "search down"
+            }),
+        )]);
+        let output = run_fetch_with("token", &ctx, &failure, &mut state);
+        assert_eq!(failure.requests().len(), 1);
+        assert_eq!(failure.requests()[0].url, "https://api.notion.com/v1/search");
+        assert!(output.view.as_ref().unwrap().error.is_none());
+        let schema = output.settings_schema.as_ref().unwrap();
+        assert_eq!(
+            schema
+                .iter()
+                .find(|field| field.key == "selected_bases")
+                .unwrap()
+                .options
+                .as_ref()
+                .unwrap()[0]
+                .value,
+            "ds-1"
+        );
+        assert_eq!(state.discovery.as_ref().unwrap().fetched_cycle, 16);
+
+        // Retry is delayed another 15 cycles, then succeeds and updates the options.
+        for _ in 0..14 {
+            let transport = ScriptedTransport::new(Vec::new());
+            let _ = run_fetch_with("token", &ctx, &transport, &mut state);
+            assert!(transport.requests().is_empty());
+        }
+        let retry = ScriptedTransport::new(vec![search_ok(vec![ds_entry(
+            "ds-2",
+            "Projects",
+            false,
+        )])]);
+        let output = run_fetch_with("token", &ctx, &retry, &mut state);
+        assert_eq!(retry.requests().len(), 1);
+        let schema = output.settings_schema.as_ref().unwrap();
+        assert_eq!(
+            schema
+                .iter()
+                .find(|field| field.key == "selected_bases")
+                .unwrap()
+                .options
+                .as_ref()
+                .unwrap()[0]
+                .value,
+            "ds-2"
+        );
+    }
+
+    #[test]
+    fn deselecting_bases_evicts_metadata_and_schedules() {
+        let mut state = PluginState::default();
+        let ctx = context(json!({ "selected_bases": ["ds-1"] }));
+        let first = ScriptedTransport::new(vec![
+            users_me_ok(),
+            search_ok(vec![ds_entry("ds-1", "Tasks", true)]),
+            query_ok(vec![page_json("p1", "Row", None, None)]),
+        ]);
+        let _ = run_fetch_with("token", &ctx, &first, &mut state);
+        assert!(state.metadata.contains_key("ds-1"));
+        assert!(state.schedules.contains_key("ds-1"));
+
+        let empty_ctx = context(json!({}));
+        let second = ScriptedTransport::new(Vec::new());
+        let output = run_fetch_with("token", &empty_ctx, &second, &mut state);
+        assert!(second.requests().is_empty());
+        assert!(state.metadata.is_empty());
+        assert!(state.schedules.is_empty());
+        let schema = output.settings_schema.as_ref().unwrap();
+        assert!(schema.iter().any(|field| field.key == "selected_bases"));
+    }
+
+    #[test]
+    fn output_budget_enforced_for_worst_case_bases_rows_and_schema() {
+        let ids: Vec<String> = (0..7)
+            .map(|index| format!("11111111-2222-3333-4444-{index:012}"))
+            .collect();
+        let (selected, _) = select_bases(&ids, MAX_SELECTED_BASES);
+        let mut settings = Map::new();
+        settings.insert(SELECTED_BASES_KEY.to_string(), json!(ids));
+        for base in &selected {
+            settings.insert(
+                base_field_key(&base.key_prefix, "limit").to_string(),
+                json!(50),
+            );
+        }
+        let ctx = context(Value::Object(settings));
+
+        let mut props = Map::new();
+        props.insert(
+            "Name".to_string(),
+            json!({ "type": "title", "title": {} }),
+        );
+        for index in 0..80 {
+            props.insert(
+                format!("Prop_{index:03}_{}", "p".repeat(60)),
+                json!({ "type": "rich_text", "rich_text": {} }),
+            );
+        }
+        let properties = Value::Object(props);
+        let entries: Vec<Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                json!({
+                    "object": "data_source",
+                    "id": id,
+                    "title": [ { "plain_text": format!("Worst Case Base {index}") } ],
+                    "properties": properties.clone()
+                })
+            })
+            .collect();
+
+        let mut replies = vec![users_me_ok(), search_ok(entries)];
+        let long_title = "x".repeat(120);
+        for base_index in 0..7 {
+            let pages: Vec<Value> = (0..50)
+                .map(|row| {
+                    let page_id = format!(
+                        "page-{base_index:02}-{row:02}-{}",
+                        "0".repeat(25)
+                    );
+                    page_json(&page_id, &long_title, None, None)
+                })
+                .collect();
+            replies.push(query_ok(pages));
+        }
+        let transport = ScriptedTransport::new(replies);
+        let mut state = PluginState::default();
+        let output = run_fetch_with("token", &ctx, &transport, &mut state);
+        let wire = output.to_json(12);
+        assert!(
+            wire.len() <= OUTPUT_BUDGET_BYTES,
+            "serialized output {} exceeds budget {}",
+            wire.len(),
+            OUTPUT_BUDGET_BYTES
+        );
+        assert!(wire.len() <= HOST_OUTPUT_LIMIT_BYTES);
+        let value: Value = serde_json::from_str(&wire).unwrap();
+        assert!(
+            value.get("view").is_none(),
+            "expected trimmed sections, got error view: {:?}",
+            value.get("view")
+        );
+        let sections = value["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 7);
+        let counts: Vec<usize> = sections
+            .iter()
+            .map(|section| {
+                section["items"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0)
+            })
+            .collect();
+        assert!(counts.iter().sum::<usize>() > 0, "some rows must remain");
+        assert!(
+            counts[0] >= counts[6],
+            "earlier bases keep rows before later bases: {counts:?}"
+        );
+        assert!(value.get("settingsSchema").is_some());
+        for field in output.settings_schema.as_ref().unwrap() {
+            field.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn output_budget_trims_oversized_discovery_options_keeping_selected() {
+        let selected_id = "ds-selected";
+        let selected_entry = ds_entry(selected_id, "ZZZ Selected", true);
+        let mut entries = Vec::with_capacity(401);
+        for index in 0..400 {
+            let id = format!("11111111-2222-3333-4444-{index:012}");
+            let title = format!("Database {index:03} {}", "d".repeat(90));
+            entries.push(ds_entry(&id, &title, false));
+        }
+        entries.push(selected_entry);
+
+        let mut state = PluginState::default();
+        let ctx = context(json!({ "selected_bases": [selected_id] }));
+        let transport = ScriptedTransport::new(vec![
+            users_me_ok(),
+            search_ok(entries),
+            query_ok(vec![page_json("p1", "Selected row", None, None)]),
+        ]);
+        let output = run_fetch_with("token", &ctx, &transport, &mut state);
+        let wire = output.to_json(12);
+        assert!(
+            wire.len() <= OUTPUT_BUDGET_BYTES,
+            "serialized output {} exceeds budget {}",
+            wire.len(),
+            OUTPUT_BUDGET_BYTES
+        );
+        assert!(wire.len() <= HOST_OUTPUT_LIMIT_BYTES);
+        let value: Value = serde_json::from_str(&wire).unwrap();
+        assert!(value.get("view").is_none());
+        let sections = value["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["items"].as_array().unwrap().len(), 1);
+        let schema = output.settings_schema.as_ref().unwrap();
+        for field in schema {
+            field.validate().unwrap();
+        }
+        let selection = schema
+            .iter()
+            .find(|field| field.key == "selected_bases")
+            .expect("selected_bases field remains");
+        let options = selection.options.as_ref().unwrap();
+        assert!(!options.is_empty());
+        assert!(options.len() < 401, "options were trimmed to fit");
+        assert!(
+            options.iter().any(|option| option.value == selected_id),
+            "currently selected option is preserved"
+        );
     }
 }

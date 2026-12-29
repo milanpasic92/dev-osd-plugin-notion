@@ -4,8 +4,8 @@
 use crate::discovery::{DataSourceMeta, DiscoveredBase, PropertyMeta};
 use crate::model::Page;
 use devosd::{
-    Context, Item, Section, SelectOption, SettingField, SettingType, Summary, Tone,
-    MAX_SETTINGS_FIELDS,
+    Context, Item, PluginOutput, Section, SelectOption, SettingField, SettingType, Summary, Tone,
+    View, MAX_SETTINGS_FIELDS,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -43,8 +43,15 @@ pub const ROW_MAX_CHARS: usize = 120;
 pub const MAX_TEMPLATE_CHARS: usize = 500;
 /// Maximum raw JSON filter text size in bytes.
 pub const MAX_FILTER_JSON_BYTES: usize = 8192;
-/// Maximum dynamic schema field description length.
+/// Maximum dynamic schema field description length (host validation limit).
 pub const MAX_DESCRIPTION_CHARS: usize = 500;
+/// Target serialized output budget (60 KiB, leaving 4 KiB headroom below the 64 KiB host cap).
+pub const OUTPUT_BUDGET_BYTES: usize = 60 * 1024;
+/// Hard host output JSON cap (only used by tests/documentation; the plugin targets
+/// [`OUTPUT_BUDGET_BYTES`]).
+pub const HOST_OUTPUT_LIMIT_BYTES: usize = 65_536;
+/// Maximum `_columns` description length (property list is truncated to fit).
+pub const COLUMNS_DESCRIPTION_CHARS: usize = 200;
 /// Maximum dynamic schema field label length.
 pub const MAX_LABEL_CHARS: usize = 120;
 /// Maximum option value/label length.
@@ -154,6 +161,8 @@ pub struct BaseSchedule {
     pub config_fingerprint: u64,
     /// Whether `config_fingerprint` is populated.
     pub has_config_fingerprint: bool,
+    /// Effective refresh interval at the last fetch (bounds virtual clock advance).
+    pub refresh_seconds: u64,
 }
 
 /// Returns the stable setting key for one per-base field.
@@ -194,31 +203,64 @@ pub fn select_bases(raw: &[String], max_bases: usize) -> (Vec<SelectedBase>, usi
     let ignored = ids.len().saturating_sub(max_bases);
     ids.truncate(max_bases);
 
+    // Collision suffixes are deterministic functions of the data source ID (never selection
+    // order): if several IDs sanitize to the same base prefix, every member of that group gets
+    // a stable hash suffix.
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for id in &ids {
+        let base = normalized_key_base(id);
+        *base_counts.entry(base).or_insert(0) += 1;
+    }
+
     let mut used = BTreeSet::new();
     let mut selected = Vec::with_capacity(ids.len());
     for id in ids {
-        let base = sanitize_key_part(&id);
-        let mut prefix = if base.is_empty() {
-            "data-source".to_string()
+        let base = normalized_key_base(&id);
+        let collides = base_counts.get(&base).copied().unwrap_or(0) > 1;
+        let mut candidate = if collides {
+            prefixed_with_id_hash(&base, &id, 0)
         } else {
             base.clone()
         };
-        let mut counter = 2u32;
-        while used.contains(&prefix) {
-            let suffix = format!("-{counter}");
-            let available = MAX_KEY_ID_BYTES.saturating_sub(suffix.len());
-            let mut candidate = truncate_chars(&base, available);
-            if candidate.is_empty() {
-                candidate = "data-source".to_string();
-            }
-            candidate.push_str(&suffix);
-            prefix = candidate;
-            counter += 1;
+        let mut salt = 1u64;
+        while used.contains(&candidate) {
+            candidate = prefixed_with_id_hash(&base, &id, salt);
+            salt = salt.wrapping_add(1);
         }
-        used.insert(prefix.clone());
-        selected.push(SelectedBase { id, key_prefix: prefix });
+        used.insert(candidate.clone());
+        selected.push(SelectedBase {
+            id,
+            key_prefix: candidate,
+        });
     }
     (selected, ignored)
+}
+
+fn normalized_key_base(id: &str) -> String {
+    let base = sanitize_key_part(id);
+    if base.is_empty() {
+        "data-source".to_string()
+    } else {
+        base
+    }
+}
+
+fn prefixed_with_id_hash(base: &str, id: &str, salt: u64) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.trim().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= salt;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let suffix = format!("-{hash:016x}");
+    let available = MAX_KEY_ID_BYTES.saturating_sub(suffix.len());
+    let mut candidate = truncate_chars(base, available);
+    if candidate.is_empty() {
+        candidate = "data-source".to_string();
+    }
+    candidate.push_str(&suffix);
+    candidate
 }
 
 fn sanitize_key_part(id: &str) -> String {
@@ -508,10 +550,10 @@ pub fn build_settings_schema(
 
         let columns_description = match meta {
             Some(meta) => format!(
-                "Ordered property names shown (title first) when the row template is empty; empty list uses the default template. Available: {}",
+                "Columns when row template is empty (empty = default template). Properties: {}",
                 available_properties(meta)
             ),
-            None => "Available properties unavailable (metadata could not be loaded). Ordered property names shown (title first) when the row template is empty; empty list uses the default template.".to_string(),
+            None => "Columns when row template is empty (empty = default template). Available properties unavailable: metadata could not be loaded.".to_string(),
         };
         schema.push(
             SettingField::new(
@@ -520,7 +562,10 @@ pub fn build_settings_schema(
                 SettingType::List,
             )
             .with_default(json!([]))
-            .with_description(truncate_chars(&columns_description, MAX_DESCRIPTION_CHARS)),
+            .with_description(truncate_chars(
+                &columns_description,
+                COLUMNS_DESCRIPTION_CHARS,
+            )),
         );
         schema.push(
             SettingField::new(
@@ -729,24 +774,45 @@ fn resolve_column_property(column: &str, meta: &DataSourceMeta) -> Option<String
         .map(|property| property.name.clone())
 }
 
-fn placeholders_in(template: &str) -> Vec<String> {
-    let chars: Vec<char> = template.chars().collect();
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '{' {
-            if let Some(relative) = chars[index + 1..].iter().position(|&ch| ch == '}') {
-                let end = index + 1 + relative;
-                let name: String = chars[index + 1..end].iter().collect();
-                out.push(name.trim().to_string());
-                index = end + 1;
-                continue;
-            }
+enum TemplateSegment<'a> {
+    Text(&'a str),
+    Placeholder(String),
+}
+
+/// Shared template scanner used by placeholder discovery and row rendering.
+fn template_segments(template: &str) -> Vec<TemplateSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < template.len() {
+        let Some(relative_open) = template[cursor..].find('{') else {
+            segments.push(TemplateSegment::Text(&template[cursor..]));
             break;
+        };
+        let open = cursor + relative_open;
+        if open > cursor {
+            segments.push(TemplateSegment::Text(&template[cursor..open]));
         }
-        index += 1;
+        let Some(relative_close) = template[open + 1..].find('}') else {
+            segments.push(TemplateSegment::Text(&template[open..]));
+            break;
+        };
+        let close = open + 1 + relative_close;
+        segments.push(TemplateSegment::Placeholder(
+            template[open + 1..close].trim().to_string(),
+        ));
+        cursor = close + 1;
     }
-    out
+    segments
+}
+
+fn placeholders_in(template: &str) -> Vec<String> {
+    template_segments(template)
+        .into_iter()
+        .filter_map(|segment| match segment {
+            TemplateSegment::Placeholder(name) => Some(name),
+            TemplateSegment::Text(_) => None,
+        })
+        .collect()
 }
 
 /// Ordered property names to request with repeated `filter_properties` query parameters
@@ -963,23 +1029,14 @@ fn render_template(
     meta: &DataSourceMeta,
     config: &BaseConfig,
 ) -> String {
-    let chars: Vec<char> = template.chars().collect();
     let mut out = String::new();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '{' {
-            if let Some(relative) = chars[index + 1..].iter().position(|&ch| ch == '}') {
-                let end = index + 1 + relative;
-                let name: String = chars[index + 1..end].iter().collect();
-                out.push_str(&placeholder_value(name.trim(), page, meta, config));
-                index = end + 1;
-                continue;
+    for segment in template_segments(template) {
+        match segment {
+            TemplateSegment::Text(text) => out.push_str(text),
+            TemplateSegment::Placeholder(name) => {
+                out.push_str(&placeholder_value(&name, page, meta, config));
             }
-            out.extend(chars[index..].iter());
-            break;
         }
-        out.push(chars[index]);
-        index += 1;
     }
     out
 }
@@ -992,10 +1049,16 @@ fn render_columns(page: &Page, meta: &DataSourceMeta, config: &BaseConfig) -> St
         if column.is_empty() {
             continue;
         }
-        if column == "title" || title_name.as_deref() == Some(column) {
+        if column == "title" {
             continue;
         }
         if let Some(name) = resolve_column_property(column, meta) {
+            if title_name
+                .as_deref()
+                .is_some_and(|title| title.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
             if page.properties.contains_key(&name) {
                 parts.push(page.property(&name));
             }
@@ -1028,6 +1091,23 @@ pub fn render_row(page: &Page, meta: &DataSourceMeta, config: &BaseConfig) -> St
     }
 }
 
+fn row_summary(count: usize) -> String {
+    if count == 1 {
+        "1 row".to_string()
+    } else {
+        format!("{count} rows")
+    }
+}
+
+fn rendered_items(config: &BaseConfig, meta: &DataSourceMeta, pages: &[Page]) -> Vec<Item> {
+    let limit = config.limit as usize;
+    pages
+        .iter()
+        .take(limit)
+        .map(|page| Item::new(render_row(page, meta, config)).id(page.id.clone()))
+        .collect()
+}
+
 /// Builds a successful section for a base (one section per selected base).
 pub fn success_section(
     config: &BaseConfig,
@@ -1036,24 +1116,31 @@ pub fn success_section(
     discovered_title: &str,
 ) -> Section {
     let title = resolved_section_title(config, discovered_title, Some(meta));
-    let limit = config.limit as usize;
-    let items: Vec<Item> = pages
-        .iter()
-        .take(limit)
-        .map(|page| {
-            Item::new(render_row(page, meta, config)).id(page.id.clone())
-        })
-        .collect();
-    let count = items.len();
-    let summary = if count == 1 {
-        "1 row".to_string()
-    } else {
-        format!("{count} rows")
-    };
+    let items = rendered_items(config, meta, pages);
+    let summary = row_summary(items.len());
     Section::new(title)
         .with_id(section_id_for_base(&config.id))
         .with_max_rows(config.limit as u32)
         .with_summary_item(Summary::with_tone(summary, Tone::Neutral))
+        .with_items(items)
+}
+
+/// Builds a section that keeps the last successful cached rows but shows a critical summary
+/// notice for a failed update (used when a due refresh fails while cached rows exist).
+pub fn stale_error_section(
+    config: &BaseConfig,
+    meta: &DataSourceMeta,
+    pages: &[Page],
+    discovered_title: &str,
+    message: &str,
+) -> Section {
+    let title = resolved_section_title(config, discovered_title, Some(meta));
+    let items = rendered_items(config, meta, pages);
+    let summary = truncate_chars(&format!("Update failed: {message}"), ROW_MAX_CHARS);
+    Section::new(title)
+        .with_id(section_id_for_base(&config.id))
+        .with_max_rows(config.limit as u32)
+        .with_summary_item(Summary::with_tone(summary, Tone::Crit))
         .with_items(items)
 }
 
@@ -1091,6 +1178,15 @@ pub fn advance_elapsed(schedule: &mut BaseSchedule, seconds: u64) {
     schedule.elapsed_seconds = schedule.elapsed_seconds.saturating_add(seconds);
 }
 
+/// Advances the virtual clock by at most the base's refresh interval, bounding distortion when
+/// the host triggers immediate refreshes (settings change / Refresh now).
+pub fn advance_elapsed_clamped(schedule: &mut BaseSchedule, seconds: u64) {
+    let step = seconds.min(schedule.refresh_seconds);
+    if step > 0 {
+        advance_elapsed(schedule, step);
+    }
+}
+
 /// Computes the next plugin refresh delay: `max(10, min remaining due time)` clamped to
 /// `5..=3600`, or 60 when no bases are selected.
 pub fn next_refresh_seconds<'a>(
@@ -1116,6 +1212,176 @@ pub fn next_refresh_seconds<'a>(
     min_remaining
         .max(MIN_NEXT_REFRESH_SECONDS)
         .clamp(5, MAX_NEXT_REFRESH_SECONDS)
+}
+
+/// Serialized byte length of a plugin output (wire JSON). Used to enforce the host output cap.
+pub fn serialized_output_len(output: &PluginOutput) -> usize {
+    serde_json::to_string(output)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn clear_items(output: &mut PluginOutput) {
+    if let Some(sections) = output.sections.as_mut() {
+        for section in sections.iter_mut() {
+            section.items.clear();
+        }
+    }
+    if let Some(view) = output.view.as_mut() {
+        view.items.clear();
+    }
+}
+
+fn serialized_overhead_len(output: &PluginOutput) -> usize {
+    let mut skeleton = output.clone();
+    clear_items(&mut skeleton);
+    serialized_output_len(&skeleton)
+}
+
+fn remove_one_item(output: &mut PluginOutput) -> bool {
+    if let Some(sections) = output.sections.as_mut() {
+        for section in sections.iter_mut().rev() {
+            if section.items.pop().is_some() {
+                if section
+                    .summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.tone == Tone::Neutral)
+                {
+                    let summary = row_summary(section.items.len());
+                    section.summary = Some(Summary::with_tone(summary, Tone::Neutral));
+                }
+                return true;
+            }
+        }
+    }
+    if let Some(view) = output.view.as_mut() {
+        if view.items.pop().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn trim_schema_descriptions(output: &mut PluginOutput, max_chars: usize) {
+    if let Some(schema) = output.settings_schema.as_mut() {
+        for field in schema.iter_mut() {
+            if field.description.is_none() {
+                continue;
+            }
+            if max_chars == 0 {
+                field.description = None;
+            } else if let Some(description) = field.description.as_deref() {
+                if description.chars().count() > max_chars {
+                    field.description = Some(truncate_chars(description, max_chars));
+                }
+            }
+        }
+    }
+}
+
+/// Drops one option from a schema select/multiselect field (preferring selected base IDs for
+/// `selected_bases`), removing the field if its options become empty. Returns true on change.
+fn drop_one_schema_option(output: &mut PluginOutput, preferred_option_values: &[String]) -> bool {
+    let Some(schema) = output.settings_schema.as_mut() else {
+        return false;
+    };
+    let mut order: Vec<usize> = schema
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.key == SELECTED_BASES_KEY)
+        .map(|(index, _)| index)
+        .collect();
+    order.extend(
+        schema
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.key != SELECTED_BASES_KEY)
+            .map(|(index, _)| index),
+    );
+    for index in order {
+        let mut removed = false;
+        let mut remove_field = false;
+        if let Some(field) = schema.get_mut(index) {
+            if let Some(options) = field.options.as_mut() {
+                if !options.is_empty() {
+                    let position = options
+                        .iter()
+                        .rposition(|option| {
+                            !preferred_option_values
+                                .iter()
+                                .any(|preferred| preferred == option.value.as_str())
+                        })
+                        .or_else(|| options.len().checked_sub(1));
+                    if let Some(position) = position {
+                        options.remove(position);
+                        removed = true;
+                        remove_field = options.is_empty();
+                    }
+                }
+            }
+        }
+        if removed {
+            if remove_field {
+                schema.remove(index);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn budget_fallback_output(next_refresh_seconds: Option<u64>) -> PluginOutput {
+    PluginOutput::new(View::from_error(
+        "Notion output exceeded the safe size budget; reduce selected databases, row limits, or available properties.",
+    ))
+    .with_next_refresh_seconds(next_refresh_seconds.unwrap_or(DEFAULT_REFRESH_SECONDS))
+    .with_settings_schema(vec![token_field()])
+}
+
+/// Deterministically trims an output so its serialized JSON stays within
+/// [`OUTPUT_BUDGET_BYTES`] (60 KiB, leaving headroom below the 64 KiB host cap):
+/// 1. schema descriptions are shortened (200 -> 120 -> 60 -> 24 -> removed) to fit the non-row
+///    overhead;
+/// 2. discovery options are dropped from the end (keeping currently selected base options
+///    first) if the schema/overhead alone is still too large;
+/// 3. rows are removed from the last sections first (preserving earlier bases and earlier rows);
+/// 4. a last-resort error view with only the token field is returned if even the schema
+///    overhead cannot fit.
+pub fn fit_output_budget(
+    mut output: PluginOutput,
+    preferred_option_values: &[String],
+) -> PluginOutput {
+    let budget = OUTPUT_BUDGET_BYTES;
+    debug_assert!(OUTPUT_BUDGET_BYTES <= HOST_OUTPUT_LIMIT_BYTES);
+    if serialized_output_len(&output) <= budget {
+        return output;
+    }
+
+    // Fit the non-row overhead (schema + section headers/summaries) first so cached rows are
+    // only dropped when they genuinely exceed the remaining budget. Reserve a small window for
+    // at least one row before settling the overhead.
+    const ROW_RESERVE_BYTES: usize = 2048;
+    let overhead_budget = budget.saturating_sub(ROW_RESERVE_BYTES);
+    let mut description_caps = [200usize, 120, 60, 24, 0].into_iter();
+    while serialized_overhead_len(&output) > overhead_budget {
+        let Some(cap) = description_caps.next() else {
+            if drop_one_schema_option(&mut output, preferred_option_values) {
+                continue;
+            }
+            if serialized_overhead_len(&output) <= budget {
+                break;
+            }
+            return budget_fallback_output(output.next_refresh_seconds);
+        };
+        trim_schema_descriptions(&mut output, cap);
+    }
+
+    while serialized_output_len(&output) > budget {
+        if !remove_one_item(&mut output) {
+            return budget_fallback_output(output.next_refresh_seconds);
+        }
+    }
+    output
 }
 
 #[cfg(test)]
@@ -1258,6 +1524,43 @@ mod tests {
     }
 
     #[test]
+    fn key_prefix_collision_suffix_is_stable_across_selection_order() {
+        let first = select_bases(
+            &["abc".to_string(), "ABC".to_string(), "ds-1".to_string()],
+            MAX_SELECTED_BASES,
+        )
+        .0;
+        let second = select_bases(
+            &["ds-1".to_string(), "ABC".to_string(), "abc".to_string()],
+            MAX_SELECTED_BASES,
+        )
+        .0;
+        assert_eq!(first.len(), second.len());
+        for id in ["abc", "ABC", "ds-1"] {
+            let prefix_first = first
+                .iter()
+                .find(|base| base.id == id)
+                .map(|base| base.key_prefix.as_str())
+                .unwrap();
+            let prefix_second = second
+                .iter()
+                .find(|base| base.id == id)
+                .map(|base| base.key_prefix.as_str())
+                .unwrap();
+            assert_eq!(prefix_first, prefix_second, "prefix for {id} changed with order");
+            assert!(prefix_first.starts_with("abc-") || id == "ds-1");
+        }
+        assert_eq!(
+            first.iter().find(|base| base.id == "ds-1").unwrap().key_prefix,
+            "ds-1"
+        );
+        assert_ne!(
+            first.iter().find(|base| base.id == "abc").unwrap().key_prefix,
+            first.iter().find(|base| base.id == "ABC").unwrap().key_prefix
+        );
+    }
+
+    #[test]
     fn settings_schema_has_token_selection_and_ordered_per_base_fields() {
         let entries = vec![entry("ds-2", "Beta"), entry("ds-1", "Tasks")];
         let (selected, _) = select_bases(&["ds-1".to_string()], MAX_SELECTED_BASES);
@@ -1316,8 +1619,8 @@ mod tests {
         assert_eq!(columns.ty, SettingType::List);
         assert_eq!(columns.default, Some(json!([])));
         let columns_desc = columns.description.as_ref().unwrap();
+        assert!(columns_desc.chars().count() <= COLUMNS_DESCRIPTION_CHARS);
         assert!(columns_desc.contains("Name (title)"));
-        assert!(columns_desc.contains("Status (status)"));
         assert!(columns_desc.contains("Date (date)"));
 
         let template = &schema[4];
@@ -1688,12 +1991,13 @@ mod tests {
         cfg.template = "A {priority} B".to_string();
         assert_eq!(render_row(&page, &meta, &cfg), "A B");
 
-        // Empty template + columns: title first, listed columns in order, unknown skipped.
+        // Empty template + columns: title first, listed columns in order, unknown skipped;
+        // title dedupe compares resolved names case-insensitively.
         cfg.template = String::new();
         cfg.columns = vec![
             "Priority".to_string(),
             "Notes".to_string(),
-            "Name".to_string(),
+            "name".to_string(),
             "Missing".to_string(),
         ];
         assert_eq!(
@@ -1701,7 +2005,12 @@ mod tests {
             "Fix tray High line one line two"
         );
 
+        // Unterminated placeholder is rendered literally (shared template scanner).
+        cfg.template = "x {unterminated".to_string();
+        assert_eq!(render_row(&page, &meta, &cfg), "x {unterminated");
+
         // Both template and columns empty -> default template.
+        cfg.template.clear();
         cfg.columns = Vec::new();
         assert_eq!(render_row(&page, &meta, &cfg), "Fix tray In Progress 2026-12-30");
 
@@ -1880,6 +2189,66 @@ mod tests {
 
         let empty: Vec<&BaseConfig> = Vec::new();
         assert_eq!(next_refresh_seconds(empty, &schedules), 60);
+    }
+
+    #[test]
+    fn virtual_clock_advance_is_clamped_to_base_refresh_interval() {
+        let mut schedule = BaseSchedule {
+            refresh_seconds: 60,
+            ..BaseSchedule::default()
+        };
+        advance_elapsed_clamped(&mut schedule, 300);
+        assert_eq!(schedule.elapsed_seconds, 60);
+        advance_elapsed_clamped(&mut schedule, 10);
+        assert_eq!(schedule.elapsed_seconds, 70);
+
+        let mut long = BaseSchedule {
+            refresh_seconds: 300,
+            ..BaseSchedule::default()
+        };
+        advance_elapsed_clamped(&mut long, 60);
+        assert_eq!(long.elapsed_seconds, 60);
+        advance_elapsed_clamped(&mut long, 60);
+        assert_eq!(long.elapsed_seconds, 120);
+
+        let mut unset = BaseSchedule::default();
+        advance_elapsed_clamped(&mut unset, 60);
+        assert_eq!(unset.elapsed_seconds, 0);
+    }
+
+    #[test]
+    fn stale_error_section_keeps_cached_rows_and_uses_crit_summary() {
+        let meta = meta();
+        let mut cfg = config("ds-1");
+        cfg.limit = 2;
+        cfg.section_title_setting = "My Tasks".to_string();
+        let pages = vec![base_page()];
+        let section = stale_error_section(
+            &cfg,
+            &meta,
+            &pages,
+            "Tasks",
+            "Could not query Notion data source: HTTP 404 object_not_found",
+        );
+        assert!(section.error.is_none());
+        assert_eq!(section.id.as_deref(), Some("base-ds-1"));
+        assert_eq!(section.title, "My Tasks");
+        assert_eq!(section.max_rows, Some(2));
+        assert_eq!(section.items.len(), 1);
+        assert_eq!(section.items[0].id.as_deref(), Some("page-1"));
+        assert_eq!(section.items[0].text, "Fix tray In Progress 2026-12-30");
+        let summary = section.summary.as_ref().unwrap();
+        assert_eq!(summary.tone, Tone::Crit);
+        assert!(summary.text.starts_with("Update failed:"));
+        assert!(summary.text.contains("HTTP 404"));
+        assert!(summary.text.chars().count() <= ROW_MAX_CHARS);
+
+        let output = PluginOutput::from_sections([section]);
+        let value: Value = serde_json::from_str(&output.to_json(12)).unwrap();
+        assert!(value.get("view").is_none());
+        assert_eq!(value["sections"][0]["summary"]["tone"], "crit");
+        assert_eq!(value["sections"][0]["items"].as_array().unwrap().len(), 1);
+        assert!(value["sections"][0].get("error").is_none());
     }
 
     #[test]

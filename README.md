@@ -129,14 +129,17 @@ base_<lowercase data_source_id>_<suffix>
 
 Data source IDs are UUIDs (lowercase with hyphens); non-valid characters are replaced with `-`
 and the fragment is truncated so every key matches `^[a-z0-9][a-z0-9_-]*$` and is at most 64
-characters (e.g. `base_f336d0bc-b841-465b-8045-024475c079dd_template`).
+characters (e.g. `base_f336d0bc-b841-465b-8045-024475c079dd_template`). If several selected IDs
+sanitize to the same fragment (e.g. `abc` / `ABC`), every member of that colliding group gets a
+deterministic hash suffix derived from the data source ID (`base_<fragment>-<16-hex-hash>_...`),
+so key prefixes do not depend on selection order.
 
 ### Per-base fields
 
 | Suffix | Type | Default | Behavior / clamp |
 | --- | --- | --- | --- |
 | `_title` | `select` | first title property | Property names of Notion `title` type from the data source schema. Defaults to the first title property; if the setting is empty/missing or unknown, the first title-typed property of the page is used. If metadata is unavailable (or has no title property), this field is **omitted** rather than emitting an empty select. |
-| `_columns` | `list` | `[]` | Ordered property names to show when the row template is **empty**: title first, then listed columns. The description lists available property names with their types. Empty list + empty template falls back to the default template (`{title}  {status}  {date}`, i.e. title plus status/date properties when present). |
+| `_columns` | `list` | `[]` | Ordered property names to show when the row template is **empty**: title first, then listed columns (title dedupe compares resolved property names case-insensitively). The description lists available property names with their types, truncated to at most ~200 chars. Empty list + empty template falls back to the default template (`{title}  {status}  {date}`, i.e. title plus status/date properties when present). |
 | `_template` | `string` | `{title}  {status}  {date}` | Row template (max 500 chars stored). Placeholders: `{title}` = configured title property; `{Property Name}` = exact property name (case-sensitive); `{status}` / `{date}` are standard slots matched case-insensitively to a property named `status`/`date`, else the first `status`/`date`-typed property. Unknown or empty placeholders render as empty. Whitespace is collapsed and the row is truncated to at most 120 Unicode scalar values with `…`. If the template is empty and `_columns` is non-empty, columns are rendered; if both are empty the default template is used. |
 | `_sort` | `string` | `""` | `Property asc` or `Property desc` (property name may contain spaces; the **last whitespace-separated word** is the direction; `asc`/`desc` and `ascending`/`descending` accepted case-insensitively). The property must exist in the data source schema (exact case). Empty = no `sorts` sent (Notion default order). Maps to `sorts: [{ "property": ..., "direction": "ascending" | "descending" }]`. |
 | `_filter` | `string` | `""` | Simple `Property=value` equality (trim; property must exist in schema; value required) or a raw Notion JSON filter object starting with `{` (must be a JSON object, max **8192 bytes**) passed verbatim as `filter`. Empty = all rows. |
@@ -146,7 +149,8 @@ characters (e.g. `base_f336d0bc-b841-465b-8045-024475c079dd_template`).
 
 When metadata retrieval fails for a selected base, `_title` is omitted, `_columns` uses a
 fallback description, the remaining fields are still emitted, and that base's OSD section shows a
-clear metadata error; the schema stays valid.
+clear metadata error (no rows exist to cache); the schema stays valid. A failed update with cached
+rows keeps those rows with a critical summary instead (see below).
 
 ### Simple filter mapping (`Property=value`)
 
@@ -197,25 +201,30 @@ configured title property and all properties needed by the template/columns.
     tracking namespace for n3).
   - `title`: `_section` setting or database/discovered title (<=64 chars).
   - `maxRows`: `_limit` (1..=50).
-  - `summary`: `"{n} rows"` (`"1 row"` for one).
+  - `summary`: `"{n} rows"` (`"1 row"` for one), or `"Update failed: <message>"` with tone `crit`
+    when a refresh failed but cached last successful rows are available.
   - `items`: up to `_limit` pages with stable page IDs.
-  - Per-base metadata/query/config errors use `Section::from_error(title, message)` (<=240
-    chars) and do not prevent other bases from rendering.
+  - Per-base metadata/config/query failures render `Section::from_error(title, message)` (<=240
+    chars; no cached rows) only when no cached rows can be shown; if cached rows exist they are
+    kept with the critical `Update failed: ...` summary instead, and other bases still render.
 - **Per-base refresh scheduling (virtual clock):** WASM has no wall clock, so the plugin
   accumulates virtual elapsed seconds from the `nextRefreshSeconds` value it returned on the
-  previous fetch. A base is **due** when it was never fetched, when its query-affecting settings
-  changed (`_title`, `_columns`, `_template`, `_sort`, `_filter`, `_limit` fingerprint), or when
-  elapsed >= `_refresh`. All due bases are queried in that refresh; non-due bases render their
-  cached last successful pages (or cached error). On a due attempt elapsed resets to 0 (also on
-  failure, so failed bases retry on their refresh interval). `_section` and `_refresh` changes
-  render from cache / reschedule immediately. The returned `nextRefreshSeconds` is
-  `max(10, min remaining due time)` clamped to `5..=3600` (60 when no bases are selected), so the
-  default 60 s polling queries all due bases each refresh. A settings change triggers an
-  immediate host refresh; query-affecting changes force that base's query so the change is
-  visible on the next fetch.
+  previous fetch, **clamped per base to `min(previous nextRefreshSeconds, base _refresh)`** to
+  bound distortion when the host triggers immediate refreshes (settings change / Refresh now).
+  A base is **due** when it was never fetched, when its query-affecting settings changed
+  (`_title`, `_columns`, `_template`, `_sort`, `_filter`, `_limit` fingerprint), or when elapsed
+  >= `_refresh`. All due bases are queried in that refresh; non-due bases render their cached last
+  successful pages (or cached error rows). On a due attempt elapsed resets to 0 (also on failure,
+  so failed bases retry on their refresh interval) and last successful pages are retained on
+  failure. `_section` and `_refresh` changes render from cache / reschedule immediately. The
+  returned `nextRefreshSeconds` is `max(10, min remaining due time)` clamped to `5..=3600` (60
+  when no bases are selected), so the default 60 s polling queries all due bases each refresh. A
+  settings change triggers an immediate host refresh; query-affecting changes force that base's
+  query so the change is visible on the next fetch.
 - Order of selected bases is preserved; discovery/search results are only sorted for the
-  settings options list. Last successful pages are cached in memory (ready for n3 change
-  markers/poll integration).
+  settings options list. Metadata and schedule state for deselected bases are evicted on the next
+  fetch. Last successful pages are cached in memory (ready for n3 change markers/poll
+  integration).
 
 ## Limits and validation summary
 
@@ -230,7 +239,27 @@ configured title property and all properties needed by the template/columns.
 | Row text | single line, <=120 Unicode scalar values incl. `…`; page ID item id |
 | Section title | <=64 chars (normalized/truncated) |
 | Filter JSON | <=8192 bytes, JSON object |
-| Output JSON | <=64 KiB shared by sections + settingsSchema |
+| Output JSON | **<=60 KiB enforced budget** (4 KiB headroom under the 64 KiB host cap), shared by sections + settingsSchema |
+
+### Output size budget
+
+The host rejects output JSON over **64 KiB** (persistent plugin error state), so the plugin
+deterministically budgets every returned output to **<=60 KiB** (61,440 bytes) before returning:
+
+1. Schema descriptions are truncated progressively (`200 -> 120 -> 60 -> 24` chars, then removed)
+   if the non-row overhead (schema + section headers/summaries) does not fit; `_columns`
+   descriptions are already capped at ~200 chars (property list truncated).
+2. If the schema/overhead alone is still too large, select/multiselect options are dropped from
+   the end of the `selected_bases` list first (currently selected base IDs are preserved until
+   last; fields with no options left are omitted) — relevant only for very large discovery lists.
+3. Rows are then removed from the **last** sections first (preserving earlier bases and earlier
+   rows; `"{n} rows"` summaries are updated); section structure is kept.
+4. If even the overhead cannot fit, a valid error view plus only the `notion_token` field is
+   returned as a last-resort fallback.
+
+Worst-case tests cover 7 bases × 50 rows × 120-char values with many/long properties and huge
+discovery option lists, asserting serialized JSON <=60 KiB, <=64 KiB host cap, and a valid
+output (no invalid-output error state).
 
 ## Security and limits
 
