@@ -314,13 +314,15 @@ virtual-time backoff:
   backoff`). On a 429 the cycle stops immediately (no further queries/metadata/search pages are
   attempted, including other due bases) and the base stays due so it retries after the backoff.
 - **While backing off** (`rate_limit_backoff > 0`, decremented by the virtual elapsed interval
-  from the previous `nextRefreshSeconds`): **all** API calls are skipped (token validation,
-  discovery/search, metadata, queries). Cached rows/summaries (or cached error info) are
-  rendered with a critical rate-limit notice (`"Rate limited — cached rows (retry in <n>s)"` or a
-  rate-limit error for bases without cached rows); last good pages and markers are preserved and
-  frozen; discovery pagination progress is kept. `nextRefreshSeconds = max(10, remaining
-  backoff)` clamped to `5..=3600`. Once the backoff expires, normal fetching resumes (discovery
-  continues from its saved cursor, due bases are retried within the budget).
+  from the previous `nextRefreshSeconds`, clamped to `min(elapsed_step, last_backoff_interval)`
+  so a host-forced early refresh with a stale/oversized interval cannot consume the Retry-After
+  window prematurely): **all** API calls are skipped (token validation, discovery/search,
+  metadata, queries). Cached rows/summaries (or cached error info) are rendered with a critical
+  rate-limit notice (`"Rate limited — cached rows (retry in <n>s)"` or a rate-limit error for
+  bases without cached rows); last good pages and markers are preserved and frozen; discovery
+  pagination progress is kept. `nextRefreshSeconds = max(10, remaining backoff)` clamped to
+  `5..=3600`. Once the backoff expires, normal fetching resumes (discovery continues from its
+  saved cursor, due bases are retried within the budget).
 - Rate-limit errors/notices never include the token or `Authorization` header.
 
 ## Limits and validation summary
@@ -354,7 +356,9 @@ deterministically budgets every returned output to **<=60 KiB** (61,440 bytes) b
    the end of the `selected_bases` list first (currently selected base IDs are preserved until
    last; fields with no options left are omitted) — relevant only for very large discovery lists.
 3. Rows are then removed from the **last** sections first (preserving earlier bases and earlier
-   rows; `"{n} rows"` summaries are updated); section structure is kept.
+   rows; Neutral summaries are recomputed from the remaining items, keeping `"{n} rows"` plus
+   accurate ` · +a ~c −r` marker counts and not counting transient removed rows as regular
+   rows); section structure is kept.
 4. If even the overhead cannot fit, a valid error view plus only the `notion_token` field is
    returned as a last-resort fallback.
 

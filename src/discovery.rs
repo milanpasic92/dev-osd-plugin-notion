@@ -8,7 +8,7 @@
 use crate::api::{ApiError, HttpTransport, NotionClient, RequestBudget};
 use crate::model::Page;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `page_size` sent to `/v1/search`.
 pub const SEARCH_PAGE_SIZE: u32 = 100;
@@ -112,19 +112,35 @@ pub struct DiscoveryOutcome {
 
 /// Incremental paginated `/v1/search` state so discovery can span multiple fetch cycles within
 /// the per-cycle request budget (WASM has no clock/sleep; pages are resumed across cycles).
+///
+/// Only small entry fields (id/title/url/object) are retained for all discovered data sources;
+/// full property-schema `meta` is kept only for the `wanted_meta` IDs (the currently selected
+/// bases, at most 7) to bound memory across pages. All other entries have `meta = None` at insert
+/// and in outcomes; wanted metadata is attached again in [`Self::partial_entries`].
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveryPager {
     cursor: Option<String>,
     by_id: BTreeMap<String, DiscoveredBase>,
+    meta_by_id: BTreeMap<String, DataSourceMeta>,
+    wanted_meta: BTreeSet<String>,
     pages_fetched: usize,
     complete: bool,
     truncated: bool,
 }
 
 impl DiscoveryPager {
-    /// Starts a fresh search pager.
+    /// Starts a fresh search pager that keeps no property metadata for any entry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts a fresh search pager that retains property metadata only for `ids` (the selected
+    /// bases); metadata for all other discovered entries is stripped at insert time.
+    pub fn with_wanted_meta(ids: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            wanted_meta: ids.into_iter().collect(),
+            ..Self::default()
+        }
     }
 
     /// Whether all pages (or the page cap) have been fetched.
@@ -133,9 +149,22 @@ impl DiscoveryPager {
         self.complete
     }
 
-    /// Entries accumulated so far, deduplicated and sorted deterministically (title, then ID).
+    /// Entries accumulated so far, deduplicated and sorted deterministically (title, then ID),
+    /// with property metadata attached only for the `wanted_meta` (selected) IDs.
     pub fn partial_entries(&self) -> Vec<DiscoveredBase> {
-        let mut entries: Vec<DiscoveredBase> = self.by_id.values().cloned().collect();
+        let mut entries: Vec<DiscoveredBase> = self
+            .by_id
+            .values()
+            .cloned()
+            .map(|mut entry| {
+                entry.meta = self
+                    .wanted_meta
+                    .contains(&entry.id)
+                    .then(|| self.meta_by_id.get(&entry.id).cloned())
+                    .flatten();
+                entry
+            })
+            .collect();
         sort_discovered(&mut entries);
         entries
     }
@@ -175,7 +204,18 @@ impl DiscoveryPager {
             let value = client.search(&Value::Object(body))?;
             self.pages_fetched += 1;
             let page = parse_search_page(&value)?;
-            for entry in page.results {
+            for mut entry in page.results {
+                // Bound pager memory: never retain property schemas for unselected entries; keep
+                // selected entries' metadata in a separate small map and strip it from the entry.
+                let meta = if self.wanted_meta.contains(&entry.id) {
+                    entry.meta.take()
+                } else {
+                    entry.meta = None;
+                    None
+                };
+                if let Some(meta) = meta {
+                    self.meta_by_id.entry(entry.id.clone()).or_insert(meta);
+                }
                 match self.by_id.get_mut(&entry.id) {
                     Some(existing) => {
                         if existing.title.trim().is_empty() && !entry.title.trim().is_empty() {
@@ -183,9 +223,6 @@ impl DiscoveryPager {
                         }
                         if existing.url.trim().is_empty() && !entry.url.trim().is_empty() {
                             existing.url = entry.url;
-                        }
-                        if existing.meta.is_none() && entry.meta.is_some() {
-                            existing.meta = entry.meta;
                         }
                     }
                     None => {
@@ -802,6 +839,77 @@ mod tests {
         let third_request: Value =
             serde_json::from_str(transport.requests()[2].body.as_deref().unwrap()).unwrap();
         assert_eq!(third_request["start_cursor"], "c2");
+    }
+
+    #[test]
+    fn discovery_pager_keeps_metadata_only_for_wanted_selected_ids() {
+        let transport = ScriptedTransport::new(vec![MockReply::Json(
+            200,
+            json!({
+                "object": "list",
+                "has_more": false,
+                "next_cursor": null,
+                "results": [
+                    {
+                        "object": "data_source",
+                        "id": "ds-1",
+                        "title": [ { "plain_text": "Tasks" } ],
+                        "properties": {
+                            "Name": { "type": "title", "title": {} },
+                            "Status": { "type": "status", "status": { "options": [ { "name": "Done" } ] } }
+                        }
+                    },
+                    {
+                        "object": "data_source",
+                        "id": "ds-2",
+                        "title": [ { "plain_text": "Projects" } ],
+                        "properties": {
+                            "Name": { "type": "title", "title": {} },
+                            "Due": { "type": "date", "date": {} }
+                        }
+                    }
+                ]
+            }),
+        )]);
+        let client = NotionClient::new("tok", &transport);
+        let mut pager = DiscoveryPager::with_wanted_meta(vec!["ds-1".to_string()]);
+        let mut budget = RequestBudget::new(3);
+        let outcome = pager
+            .step(&client, MAX_DISCOVERY_PAGES, &mut budget)
+            .unwrap()
+            .expect("discovery complete");
+        assert_eq!(outcome.entries.len(), 2);
+        let tasks = outcome
+            .entries
+            .iter()
+            .find(|entry| entry.id == "ds-1")
+            .unwrap();
+        let meta = tasks.meta.as_ref().expect("selected base metadata attached");
+        assert_eq!(meta.title_property_names(), vec!["Name"]);
+        assert_eq!(meta.property("Status").unwrap().options, vec!["Done"]);
+        let projects = outcome
+            .entries
+            .iter()
+            .find(|entry| entry.id == "ds-2")
+            .unwrap();
+        assert!(
+            projects.meta.is_none(),
+            "unselected entry metadata is stripped at insert"
+        );
+
+        let partial = pager.partial_entries();
+        assert!(partial
+            .iter()
+            .find(|entry| entry.id == "ds-1")
+            .unwrap()
+            .meta
+            .is_some());
+        assert!(partial
+            .iter()
+            .find(|entry| entry.id == "ds-2")
+            .unwrap()
+            .meta
+            .is_none());
     }
 
     #[test]

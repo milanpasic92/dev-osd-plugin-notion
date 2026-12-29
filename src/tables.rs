@@ -1611,6 +1611,37 @@ fn serialized_overhead_len(output: &PluginOutput) -> usize {
     serialized_output_len(&skeleton)
 }
 
+fn is_removed_marker_item(item: &Item) -> bool {
+    item.changed
+        && item.highlight == Highlight::Crit
+        && item.text.starts_with(REMOVED_ROW_PREFIX)
+}
+
+/// Recomputes a Neutral section summary after budget trimming from the remaining items so the
+/// ` · +a ~c −r` change counts stay accurate (removed transient rows are not counted in the
+/// `{n} rows` total; added/changed/removed counts reflect remaining marked items).
+fn refresh_trimmed_section_summary(section: &mut Section) {
+    let row_count = section
+        .items
+        .iter()
+        .filter(|item| !is_removed_marker_item(item))
+        .count();
+    let mut counts = MarkerCounts::default();
+    for item in &section.items {
+        if !item.changed {
+            continue;
+        }
+        match item.highlight {
+            Highlight::Ok => counts.added += 1,
+            Highlight::Warn => counts.changed += 1,
+            Highlight::Crit if is_removed_marker_item(item) => counts.removed += 1,
+            _ => {}
+        }
+    }
+    let summary = marker_summary(row_count, counts);
+    section.summary = Some(Summary::with_tone(summary, Tone::Neutral));
+}
+
 fn remove_one_item(output: &mut PluginOutput) -> bool {
     if let Some(sections) = output.sections.as_mut() {
         for section in sections.iter_mut().rev() {
@@ -1620,8 +1651,7 @@ fn remove_one_item(output: &mut PluginOutput) -> bool {
                     .as_ref()
                     .is_some_and(|summary| summary.tone == Tone::Neutral)
                 {
-                    let summary = row_summary(section.items.len());
-                    section.summary = Some(Summary::with_tone(summary, Tone::Neutral));
+                    refresh_trimmed_section_summary(section);
                 }
                 return true;
             }
@@ -2849,6 +2879,82 @@ mod tests {
         let summary = section.summary.as_ref().unwrap().text.clone();
         assert!(summary.starts_with("50 rows · +0 ~0 \u{2212}"));
         assert!(summary.chars().count() <= ROW_MAX_CHARS);
+    }
+
+    #[test]
+    fn budget_trim_preserves_marker_counts_and_removed_row_accounting() {
+        let meta = meta();
+        let cfg = config("ds-1");
+        let pages = vec![
+            named_page("p1", "Alpha"),
+            named_page("p2", "Beta"),
+            named_page("p3", "Gamma"),
+        ];
+        let mut markers = BaseMarkers::default();
+        markers.entries.insert(
+            "p1".to_string(),
+            RowMarker {
+                kind: MarkerKind::Changed,
+                remaining: 2,
+                removed_text: String::new(),
+            },
+        );
+        markers.entries.insert(
+            "p2".to_string(),
+            RowMarker {
+                kind: MarkerKind::Added,
+                remaining: 2,
+                removed_text: String::new(),
+            },
+        );
+        markers.entries.insert(
+            "p4".to_string(),
+            RowMarker {
+                kind: MarkerKind::Removed,
+                remaining: 2,
+                removed_text: "Old".to_string(),
+            },
+        );
+        let section = success_section_with_markers(&cfg, &meta, &pages, "Tasks", &markers);
+        assert_eq!(
+            section.summary.as_ref().unwrap().text,
+            "3 rows · +1 ~1 \u{2212}1"
+        );
+        let mut output = PluginOutput::from_sections([section]);
+
+        // Pop the transient removed row: real row count stays 3, removed count 1 -> 0.
+        assert!(remove_one_item(&mut output));
+        let section = &output.sections.as_ref().unwrap()[0];
+        assert_eq!(section.items.len(), 3);
+        assert_eq!(
+            section.summary.as_ref().unwrap().text,
+            "3 rows · +1 ~1 \u{2212}0",
+            "removed row is not counted as a regular row and marker suffix is preserved"
+        );
+
+        // Pop plain real row p3: rows 3 -> 2, markers unchanged.
+        assert!(remove_one_item(&mut output));
+        let section = &output.sections.as_ref().unwrap()[0];
+        assert_eq!(section.items.len(), 2);
+        assert_eq!(
+            section.summary.as_ref().unwrap().text,
+            "2 rows · +1 ~1 \u{2212}0"
+        );
+
+        // Pop added row p2: rows 2 -> 1 and added count 1 -> 0.
+        assert!(remove_one_item(&mut output));
+        let section = &output.sections.as_ref().unwrap()[0];
+        assert_eq!(section.items.len(), 1);
+        assert_eq!(
+            section.summary.as_ref().unwrap().text,
+            "1 row · +0 ~1 \u{2212}0"
+        );
+
+        // Pop changed row p1: no markers remain -> plain row summary.
+        assert!(remove_one_item(&mut output));
+        let section = &output.sections.as_ref().unwrap()[0];
+        assert_eq!(section.items.len(), 0);
+        assert_eq!(section.summary.as_ref().unwrap().text, "0 rows");
     }
 
     #[test]

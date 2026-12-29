@@ -66,8 +66,8 @@ const REFRESH_SECONDS: u64 = DEFAULT_REFRESH_SECONDS;
 /// Discovery cache refresh cadence in plugin fetch cycles (avoids `/v1/search` every 60 s).
 const DISCOVERY_REFRESH_CYCLES: u32 = 15;
 /// Maximum Notion API HTTP requests made in one `devosd_fetch` cycle (the WASM sandbox has no
-/// clock/sleep; a deterministic budget of 3 requests per cycle keeps the average below ~3 req/s
-/// including backlog cycles that run on the short 10 s refresh cadence).
+/// clock/sleep; a deterministic budget of 3 requests per cycle keeps the average at or below
+/// ~3 req per 10 s (~0.3 req/s) on the short backlog cadence and lower on the normal 60 s poll).
 pub const MAX_API_CALLS_PER_CYCLE: u32 = 3;
 
 /// Cached outcome of the token validation call for the current worker lifetime.
@@ -113,6 +113,9 @@ struct PluginState {
     cycles: u32,
     /// Remaining virtual seconds of the global 429 backoff (`0` = not backing off).
     rate_limit_backoff: u64,
+    /// Backoff interval scheduled on the previous fetch while backing off; clamps how much a
+    /// single virtual elapsed step may decrement the remaining backoff.
+    last_backoff_interval: u64,
     /// Last 429 error text for the rate-limit notice while backing off (never contains secrets).
     rate_limit_message: Option<String>,
 }
@@ -350,6 +353,116 @@ fn cached_backoff_output(
         .with_settings_schema(schema)
 }
 
+/// Applies a 429 backoff and returns the cached backoff output with the remaining delay as
+/// `nextRefreshSeconds`, updating the virtual clock and backoff interval tracking.
+fn rate_limit_abort_output(
+    state: &mut PluginState,
+    ctx: &Context,
+    fingerprint: u64,
+    user: &UserMe,
+    selected: &[SelectedBase],
+    error: &ApiError,
+    backoff: u64,
+) -> PluginOutput {
+    state.rate_limit_backoff = backoff;
+    state.rate_limit_message = Some(error.to_string());
+    let next_seconds = backoff_next_refresh(backoff);
+    let output = cached_backoff_output(state, ctx, fingerprint, Some(user), selected, next_seconds);
+    state.last_interval_seconds = next_seconds;
+    state.last_backoff_interval = next_seconds;
+    output
+}
+
+/// Marks a due attempt as completed (non-429 failure or success): fetched_once, elapsed 0,
+/// current config fingerprint and refresh interval.
+fn mark_attempt_refreshed(schedule: &mut BaseSchedule, config: &BaseConfig) {
+    schedule.fetched_once = true;
+    schedule.elapsed_seconds = 0;
+    schedule.config_fingerprint = config_fingerprint(config);
+    schedule.has_config_fingerprint = true;
+    schedule.refresh_seconds = config.refresh_seconds;
+}
+
+/// Single place for failed due-attempt schedule semantics:
+/// - `keep_due = false` (non-429 error): mark the attempt complete so the base retries on its
+///   refresh interval; keep cached pages and freeze active markers (markers reset only when the
+///   display/config fingerprint changed).
+/// - `keep_due = true` (429 / budget deferral): keep the due state (`fetched_once`, elapsed and
+///   config fingerprint untouched) so the base retries as soon as backoff/budget allows; keep
+///   cached pages and freeze markers (reset only on display/config fingerprint change).
+fn finalize_failure(
+    schedule: &mut BaseSchedule,
+    config: &BaseConfig,
+    message: impl Into<String>,
+    keep_due: bool,
+) {
+    if !keep_due {
+        mark_attempt_refreshed(schedule, config);
+    }
+    schedule.refresh_seconds = config.refresh_seconds;
+    reset_markers_if_config_changed(schedule, config);
+    schedule.last_error = Some(message.into());
+}
+
+/// Renders a base's cached state consistently (markers applied/frozen, cached rows + critical
+/// stale-error summary when an error exists, cached rows + marker summary when healthy, or an
+/// error section only when no cached rows exist). With `pending_without_cache`, a due base with
+/// no cached rows/error renders the neutral queued `pending_section` (budget deferral) instead of
+/// an error. `metadata_fallback` is used when metadata is missing and there is no cached error.
+fn render_cached_or_error(
+    config: &BaseConfig,
+    meta: Option<&DataSourceMeta>,
+    schedule: &BaseSchedule,
+    discovered_title: &str,
+    pending_without_cache: bool,
+    metadata_fallback: &str,
+) -> Section {
+    match meta {
+        Some(meta) => match (&schedule.last_error, &schedule.last_pages) {
+            (Some(message), Some(pages)) => stale_error_section_with_markers(
+                config,
+                meta,
+                pages,
+                discovered_title,
+                message,
+                &schedule.markers,
+            ),
+            (Some(message), None) => {
+                error_section(config, discovered_title, Some(meta), message.clone())
+            }
+            (None, Some(pages)) => success_section_with_markers(
+                config,
+                meta,
+                pages,
+                discovered_title,
+                &schedule.markers,
+            ),
+            (None, None) => {
+                if pending_without_cache {
+                    pending_section(config, discovered_title, Some(meta))
+                } else {
+                    debug_assert!(false, "non-due base must have cached rows or a cached error");
+                    error_section(
+                        config,
+                        discovered_title,
+                        Some(meta),
+                        "No cached Notion rows are available yet.",
+                    )
+                }
+            }
+        },
+        None => {
+            if let Some(message) = &schedule.last_error {
+                error_section(config, discovered_title, None, message.clone())
+            } else if pending_without_cache {
+                pending_section(config, discovered_title, None)
+            } else {
+                error_section(config, discovered_title, None, metadata_fallback)
+            }
+        }
+    }
+}
+
 fn discovered_title_for(entries: &[DiscoveredBase], id: &str) -> String {
     entries
         .iter()
@@ -409,13 +522,17 @@ fn run_fetch_with_inner<T: HttpTransport>(
     state.schedules.retain(|id, _| selected_ids.contains(id));
     state.metadata.retain(|id, _| selected_ids.contains(id));
 
-    // Advance the virtual clock by the interval scheduled on the previous fetch: the global 429
-    // backoff decrements by the full elapsed step, per-base schedules clamp to the base refresh.
+    // Advance the virtual clock by the interval scheduled on the previous fetch. The global 429
+    // backoff decrement is clamped to `min(elapsed_step, last_backoff_interval)` so a stale or
+    // host-forced oversized interval cannot consume the Retry-After window prematurely;
+    // per-base schedules clamp to the base refresh.
     let elapsed_step = state.last_interval_seconds;
     if state.rate_limit_backoff > 0 {
-        state.rate_limit_backoff = state.rate_limit_backoff.saturating_sub(elapsed_step);
+        let backoff_step = elapsed_step.min(state.last_backoff_interval);
+        state.rate_limit_backoff = state.rate_limit_backoff.saturating_sub(backoff_step);
         if state.rate_limit_backoff == 0 {
             state.rate_limit_message = None;
+            state.last_backoff_interval = 0;
         }
     }
     if elapsed_step > 0 {
@@ -458,6 +575,7 @@ fn run_fetch_with_inner<T: HttpTransport>(
             next_seconds,
         );
         state.last_interval_seconds = next_seconds;
+        state.last_backoff_interval = next_seconds;
         return output;
     }
 
@@ -511,6 +629,7 @@ fn run_fetch_with_inner<T: HttpTransport>(
                         .with_next_refresh_seconds(backoff)
                         .with_settings_schema(token_only_schema());
                         state.last_interval_seconds = backoff;
+                        state.last_backoff_interval = backoff;
                         return output;
                     }
                     if let ApiError::Auth {
@@ -566,15 +685,23 @@ fn run_fetch_with_inner<T: HttpTransport>(
         if !has_pending {
             state.discovery_progress = Some(DiscoveryProgress {
                 token_fingerprint: fingerprint,
-                pager: DiscoveryPager::new(),
+                pager: DiscoveryPager::with_wanted_meta(selected_ids.iter().cloned()),
             });
         }
-        let step_result = {
-            let progress = state
-                .discovery_progress
-                .as_mut()
-                .expect("discovery progress was just ensured");
-            progress.pager.step(&client, MAX_DISCOVERY_PAGES, &mut budget)
+        let step_result = match state.discovery_progress.as_mut() {
+            Some(progress) if progress.token_fingerprint == fingerprint => {
+                Some(progress.pager.step(&client, MAX_DISCOVERY_PAGES, &mut budget))
+            }
+            _ => None,
+        };
+        let Some(step_result) = step_result else {
+            debug_assert!(false, "discovery progress must exist for the current token");
+            let output = error_output(
+                "Notion discovery state is missing; refresh to reload.",
+                token_only_schema(),
+            );
+            state.last_interval_seconds = REFRESH_SECONDS;
+            return output;
         };
         match step_result {
             Ok(Some(outcome)) => {
@@ -613,24 +740,14 @@ fn run_fetch_with_inner<T: HttpTransport>(
             }
             Err(error) => {
                 if let Some(backoff) = error.rate_limit_backoff_seconds() {
-                    state.rate_limit_backoff = backoff;
-                    state.rate_limit_message = Some(error.to_string());
                     ctx.log(
                         LogLevel::Warn,
                         &format!("Notion discovery rate limited: {error}"),
                     );
                     // Keep the in-progress pager so pagination resumes after the backoff.
-                    let next_seconds = backoff_next_refresh(backoff);
-                    let output = cached_backoff_output(
-                        state,
-                        ctx,
-                        fingerprint,
-                        Some(&user),
-                        &selected,
-                        next_seconds,
+                    return rate_limit_abort_output(
+                        state, ctx, fingerprint, &user, &selected, &error, backoff,
                     );
-                    state.last_interval_seconds = next_seconds;
-                    return output;
                 }
                 state.discovery_progress = None;
                 ctx.log(
@@ -727,26 +844,15 @@ fn run_fetch_with_inner<T: HttpTransport>(
                     &format!("Notion base {}: {message}", base.id),
                 );
                 if let Some(backoff) = error.rate_limit_backoff_seconds() {
-                    state.rate_limit_backoff = backoff;
-                    state.rate_limit_message = Some(error.to_string());
                     // Keep the base due (do not mark the attempt as complete) and remember the
                     // error for cached/error rendering while backing off.
                     let mut schedule =
                         state.schedules.get(&base.id).cloned().unwrap_or_default();
-                    schedule.refresh_seconds = config.refresh_seconds;
-                    schedule.last_error = Some(message);
+                    finalize_failure(&mut schedule, config, message, true);
                     state.schedules.insert(base.id.clone(), schedule);
-                    let next_seconds = backoff_next_refresh(backoff);
-                    let output = cached_backoff_output(
-                        state,
-                        ctx,
-                        fingerprint,
-                        Some(&user),
-                        &selected,
-                        next_seconds,
+                    return rate_limit_abort_output(
+                        state, ctx, fingerprint, &user, &selected, &error, backoff,
                     );
-                    state.last_interval_seconds = next_seconds;
-                    return output;
                 }
                 metadata_errors.insert(base.id.clone(), message);
             }
@@ -779,50 +885,18 @@ fn run_fetch_with_inner<T: HttpTransport>(
                 continue;
             };
             reset_markers_if_config_changed(&mut schedule, config);
-            let section = match meta_option {
-                Some(meta) => match (&schedule.last_error, &schedule.last_pages) {
-                    (Some(message), Some(pages)) => stale_error_section_with_markers(
-                        config,
-                        &meta,
-                        pages,
-                        &discovered_title,
-                        message,
-                        &schedule.markers,
-                    ),
-                    (Some(message), None) => {
-                        error_section(config, &discovered_title, Some(&meta), message.clone())
-                    }
-                    (None, Some(pages)) => success_section_with_markers(
-                        config,
-                        &meta,
-                        pages,
-                        &discovered_title,
-                        &schedule.markers,
-                    ),
-                    (None, None) => {
-                        debug_assert!(
-                            false,
-                            "non-due base must have cached rows or a cached error"
-                        );
-                        error_section(
-                            config,
-                            &discovered_title,
-                            Some(&meta),
-                            "No cached Notion rows are available yet.",
-                        )
-                    }
-                },
-                None => {
-                    let message = schedule
-                        .last_error
-                        .clone()
-                        .or_else(|| metadata_errors.get(&base.id).cloned())
-                        .unwrap_or_else(|| {
-                            "Notion database metadata is not available.".to_string()
-                        });
-                    error_section(config, &discovered_title, None, message)
-                }
-            };
+            let metadata_fallback = metadata_errors
+                .get(&base.id)
+                .cloned()
+                .unwrap_or_else(|| "Notion database metadata is not available.".to_string());
+            let section = render_cached_or_error(
+                config,
+                meta_option.as_ref(),
+                &schedule,
+                &discovered_title,
+                false,
+                &metadata_fallback,
+            );
             schedule.refresh_seconds = config.refresh_seconds;
             state.schedules.insert(base.id.clone(), schedule);
             sections.push(section);
@@ -836,32 +910,30 @@ fn run_fetch_with_inner<T: HttpTransport>(
             if let Some(message) = metadata_errors.get(&base.id) {
                 // Metadata attempt failed (non-429): mark the due attempt complete, keep cached
                 // pages if any (cannot render pages without metadata), show the error.
-                schedule.fetched_once = true;
-                schedule.elapsed_seconds = 0;
-                schedule.config_fingerprint = config_fingerprint(config);
-                schedule.has_config_fingerprint = true;
-                schedule.refresh_seconds = config.refresh_seconds;
-                reset_markers_if_config_changed(&mut schedule, config);
-                schedule.last_error = Some(message.clone());
-                let message = message.clone();
-                state.schedules.insert(base.id.clone(), schedule);
-                sections.push(error_section(
+                finalize_failure(&mut schedule, config, message.clone(), false);
+                let section = render_cached_or_error(
                     config,
-                    &discovered_title,
                     None,
+                    &schedule,
+                    &discovered_title,
+                    false,
                     message,
-                ));
+                );
+                state.schedules.insert(base.id.clone(), schedule);
+                sections.push(section);
             } else {
                 // Metadata fetch was deferred by the request budget: stay due next cycle.
                 work_remaining = true;
                 reset_markers_if_config_changed(&mut schedule, config);
                 schedule.refresh_seconds = config.refresh_seconds;
-                let section = match &schedule.last_error {
-                    Some(message) => {
-                        error_section(config, &discovered_title, None, message.clone())
-                    }
-                    None => pending_section(config, &discovered_title, None),
-                };
+                let section = render_cached_or_error(
+                    config,
+                    None,
+                    &schedule,
+                    &discovered_title,
+                    true,
+                    "Notion database metadata is not available.",
+                );
                 state.schedules.insert(base.id.clone(), schedule);
                 sections.push(section);
             }
@@ -874,27 +946,14 @@ fn run_fetch_with_inner<T: HttpTransport>(
             work_remaining = true;
             reset_markers_if_config_changed(&mut schedule, config);
             schedule.refresh_seconds = config.refresh_seconds;
-            let section = match (&schedule.last_error, &schedule.last_pages) {
-                (Some(message), Some(pages)) => stale_error_section_with_markers(
-                    config,
-                    &meta,
-                    pages,
-                    &discovered_title,
-                    message,
-                    &schedule.markers,
-                ),
-                (Some(message), None) => {
-                    error_section(config, &discovered_title, Some(&meta), message.clone())
-                }
-                (None, Some(pages)) => success_section_with_markers(
-                    config,
-                    &meta,
-                    pages,
-                    &discovered_title,
-                    &schedule.markers,
-                ),
-                (None, None) => pending_section(config, &discovered_title, Some(&meta)),
-            };
+            let section = render_cached_or_error(
+                config,
+                Some(&meta),
+                &schedule,
+                &discovered_title,
+                true,
+                "Notion database metadata is not available.",
+            );
             state.schedules.insert(base.id.clone(), schedule);
             sections.push(section);
             continue;
@@ -906,29 +965,15 @@ fn run_fetch_with_inner<T: HttpTransport>(
                     LogLevel::Warn,
                     &format!("Notion base {}: {message}", base.id),
                 );
-                schedule.fetched_once = true;
-                schedule.elapsed_seconds = 0;
-                schedule.config_fingerprint = config_fingerprint(config);
-                schedule.has_config_fingerprint = true;
-                schedule.refresh_seconds = config.refresh_seconds;
-                reset_markers_if_config_changed(&mut schedule, config);
-                schedule.last_error = Some(message.clone());
-                let section = match &schedule.last_pages {
-                    Some(pages) => stale_error_section_with_markers(
-                        config,
-                        &meta,
-                        pages,
-                        &discovered_title,
-                        &message,
-                        &schedule.markers,
-                    ),
-                    None => error_section(
-                        config,
-                        &discovered_title,
-                        Some(&meta),
-                        message,
-                    ),
-                };
+                finalize_failure(&mut schedule, config, message, false);
+                let section = render_cached_or_error(
+                    config,
+                    Some(&meta),
+                    &schedule,
+                    &discovered_title,
+                    false,
+                    "Notion database metadata is not available.",
+                );
                 state.schedules.insert(base.id.clone(), schedule);
                 sections.push(section);
             }
@@ -943,11 +988,7 @@ fn run_fetch_with_inner<T: HttpTransport>(
                     Ok(value) => match parse_query_pages(&value) {
                         Ok(mut pages) => {
                             pages.truncate(config.limit as usize);
-                            schedule.fetched_once = true;
-                            schedule.elapsed_seconds = 0;
-                            schedule.config_fingerprint = config_fingerprint(config);
-                            schedule.has_config_fingerprint = true;
-                            schedule.refresh_seconds = config.refresh_seconds;
+                            mark_attempt_refreshed(&mut schedule, config);
                             reset_markers_if_config_changed(&mut schedule, config);
                             let rows = rendered_rows(config, &meta, &pages);
                             apply_successful_rows(&mut schedule, config, &rows);
@@ -970,29 +1011,15 @@ fn run_fetch_with_inner<T: HttpTransport>(
                                 LogLevel::Warn,
                                 &format!("Notion base {}: {message}", base.id),
                             );
-                            schedule.fetched_once = true;
-                            schedule.elapsed_seconds = 0;
-                            schedule.config_fingerprint = config_fingerprint(config);
-                            schedule.has_config_fingerprint = true;
-                            schedule.refresh_seconds = config.refresh_seconds;
-                            reset_markers_if_config_changed(&mut schedule, config);
-                            schedule.last_error = Some(message.clone());
-                            let section = match &schedule.last_pages {
-                                Some(pages) => stale_error_section_with_markers(
-                                    config,
-                                    &meta,
-                                    pages,
-                                    &discovered_title,
-                                    &message,
-                                    &schedule.markers,
-                                ),
-                                None => error_section(
-                                    config,
-                                    &discovered_title,
-                                    Some(&meta),
-                                    message,
-                                ),
-                            };
+                            finalize_failure(&mut schedule, config, message, false);
+                            let section = render_cached_or_error(
+                                config,
+                                Some(&meta),
+                                &schedule,
+                                &discovered_title,
+                                false,
+                                "Notion database metadata is not available.",
+                            );
                             state.schedules.insert(base.id.clone(), schedule);
                             sections.push(section);
                         }
@@ -1004,49 +1031,23 @@ fn run_fetch_with_inner<T: HttpTransport>(
                             &format!("Notion base {}: {message}", base.id),
                         );
                         if let Some(backoff) = error.rate_limit_backoff_seconds() {
-                            state.rate_limit_backoff = backoff;
-                            state.rate_limit_message = Some(error.to_string());
                             // Keep the base due so the query retries right after the backoff;
                             // keep cached pages and freeze markers (no successful render).
-                            reset_markers_if_config_changed(&mut schedule, config);
-                            schedule.refresh_seconds = config.refresh_seconds;
-                            schedule.last_error = Some(message);
+                            finalize_failure(&mut schedule, config, message, true);
                             state.schedules.insert(base.id.clone(), schedule);
-                            let next_seconds = backoff_next_refresh(backoff);
-                            let output = cached_backoff_output(
-                                state,
-                                ctx,
-                                fingerprint,
-                                Some(&user),
-                                &selected,
-                                next_seconds,
+                            return rate_limit_abort_output(
+                                state, ctx, fingerprint, &user, &selected, &error, backoff,
                             );
-                            state.last_interval_seconds = next_seconds;
-                            return output;
                         }
-                        schedule.fetched_once = true;
-                        schedule.elapsed_seconds = 0;
-                        schedule.config_fingerprint = config_fingerprint(config);
-                        schedule.has_config_fingerprint = true;
-                        schedule.refresh_seconds = config.refresh_seconds;
-                        reset_markers_if_config_changed(&mut schedule, config);
-                        schedule.last_error = Some(message.clone());
-                        let section = match &schedule.last_pages {
-                            Some(pages) => stale_error_section_with_markers(
-                                config,
-                                &meta,
-                                pages,
-                                &discovered_title,
-                                &message,
-                                &schedule.markers,
-                            ),
-                            None => error_section(
-                                config,
-                                &discovered_title,
-                                Some(&meta),
-                                message,
-                            ),
-                        };
+                        finalize_failure(&mut schedule, config, message, false);
+                        let section = render_cached_or_error(
+                            config,
+                            Some(&meta),
+                            &schedule,
+                            &discovered_title,
+                            false,
+                            "Notion database metadata is not available.",
+                        );
                         state.schedules.insert(base.id.clone(), schedule);
                         sections.push(section);
                     }
@@ -3127,5 +3128,280 @@ mod tests {
         for field in output.settings_schema.as_ref().unwrap() {
             field.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn backoff_decrement_clamps_elapsed_step_to_last_backoff_interval() {
+        let token = "token";
+        let ctx = context(json!({ "selected_bases": ["ds-1", "ds-2"] }));
+        let (mut state, _selected) = seed_two_cached_bases(token, &ctx);
+        state.rate_limit_backoff = 60;
+        state.last_backoff_interval = 10;
+        state.last_interval_seconds = 600;
+        state.rate_limit_message =
+            Some("Notion API rate limited (HTTP 429, rate_limited)".to_string());
+
+        let idle = ScriptedTransport::new(Vec::new());
+        let output = run_fetch_with(token, &ctx, &idle, &mut state);
+        assert!(idle.requests().is_empty());
+        assert_eq!(
+            state.rate_limit_backoff, 50,
+            "only min(600, last_backoff_interval 10) virtual seconds consumed"
+        );
+        assert_eq!(output.next_refresh_seconds, Some(50));
+        assert_eq!(state.last_backoff_interval, 50);
+
+        let resume = ScriptedTransport::new(vec![
+            query_ok(vec![page_json("p1", "Updated 1", None, None)]),
+            query_ok(vec![page_json("p2", "Updated 2", None, None)]),
+        ]);
+        let output = run_fetch_with(token, &ctx, &resume, &mut state);
+        assert_eq!(state.rate_limit_backoff, 0);
+        assert_eq!(resume.requests().len(), 2);
+        assert_eq!(output.next_refresh_seconds, Some(60));
+    }
+
+    #[test]
+    fn rate_limit_on_metadata_retrieval_backs_off_and_resumes() {
+        let mut state = PluginState::default();
+        let ctx = context(json!({ "selected_bases": ["ds-1"] }));
+        let first = ScriptedTransport::new(vec![
+            users_me_ok(),
+            search_ok(vec![ds_entry("ds-1", "Tasks", false)]),
+            MockReply::JsonWithHeader(
+                429,
+                json!({
+                    "object": "error",
+                    "status": 429,
+                    "code": "rate_limited",
+                    "message": "Rate limited"
+                }),
+                "retry-after",
+                "20",
+            ),
+        ]);
+        let output = run_fetch_with("token", &ctx, &first, &mut state);
+        let requests = first.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].url,
+            "https://api.notion.com/v1/data_sources/ds-1"
+        );
+        assert_eq!(output.next_refresh_seconds, Some(20));
+        assert_eq!(state.rate_limit_backoff, 20);
+        let sections = output.sections.as_ref().unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "Tasks");
+        let error = sections[0].error.as_deref().unwrap();
+        assert!(error.contains("rate limited"));
+        assert!(error.contains("429"));
+        assert!(error.contains("retry in 20s"));
+        assert!(!state.schedules.get("ds-1").unwrap().fetched_once);
+
+        let resume = ScriptedTransport::new(vec![
+            MockReply::Json(200, ds_entry("ds-1", "Tasks", true)),
+            query_ok(vec![page_json("p1", "Recovered", None, None)]),
+        ]);
+        let output = run_fetch_with("token", &ctx, &resume, &mut state);
+        assert_eq!(resume.requests().len(), 2);
+        assert_eq!(state.rate_limit_backoff, 0);
+        assert_eq!(output.next_refresh_seconds, Some(60));
+        let section = &output.sections.as_ref().unwrap()[0];
+        assert!(section.error.is_none());
+        assert_eq!(section.items[0].text, "Recovered");
+    }
+
+    #[test]
+    fn discovery_401_marks_token_invalid_and_caches_error() {
+        let mut state = PluginState::default();
+        let ctx = context(json!({}));
+        let first = ScriptedTransport::new(vec![
+            users_me_ok(),
+            MockReply::Json(
+                401,
+                json!({
+                    "object": "error",
+                    "status": 401,
+                    "code": "unauthorized",
+                    "message": "API token is invalid."
+                }),
+            ),
+        ]);
+        let output = run_fetch_with("bad-token", &ctx, &first, &mut state);
+        assert_eq!(first.requests().len(), 2);
+        let error = output
+            .view
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap();
+        assert!(error.starts_with("Invalid Notion token"));
+        assert!(error.contains("HTTP 401"));
+        assert!(error.contains("unauthorized"));
+        assert_eq!(output.next_refresh_seconds, Some(60));
+        assert!(state.connection.as_ref().is_some_and(|cached| matches!(
+            &cached.state,
+            ConnectionState::InvalidToken { status: 401, .. }
+        )));
+
+        let second = ScriptedTransport::new(Vec::new());
+        let output = run_fetch_with("bad-token", &ctx, &second, &mut state);
+        assert!(second.requests().is_empty());
+        assert!(output
+            .view
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("Invalid Notion token"));
+    }
+
+    #[test]
+    fn cached_backoff_output_handles_meta_without_pages_and_missing_meta_bases() {
+        let token = "token";
+        let token_fp = token_fingerprint(token);
+        let ctx = context(json!({ "selected_bases": ["ds-1", "ds-2"] }));
+        let mut state = PluginState::default();
+        state.token_fingerprint = Some(token_fp);
+        state.connection = Some(CachedConnection {
+            token_fingerprint: token_fp,
+            state: ConnectionState::Connected { user: bot_user() },
+        });
+        state.discovery = Some(DiscoveryCache {
+            token_fingerprint: token_fp,
+            entries: vec![
+                NotionDiscoveredBase {
+                    id: "ds-1".to_string(),
+                    title: "Tasks".to_string(),
+                    ..Default::default()
+                },
+                NotionDiscoveredBase {
+                    id: "ds-2".to_string(),
+                    title: "Projects".to_string(),
+                    ..Default::default()
+                },
+            ],
+            fetched_cycle: 1,
+        });
+        state.cycles = 1;
+        state.metadata.insert(
+            "ds-1".to_string(),
+            parse_data_source_meta("ds-1", &ds_entry("ds-1", "Tasks", true)).unwrap(),
+        );
+        state.schedules.insert(
+            "ds-1".to_string(),
+            BaseSchedule {
+                last_error: Some("Could not query Notion data source: HTTP 500".to_string()),
+                refresh_seconds: 60,
+                ..BaseSchedule::default()
+            },
+        );
+        state.schedules.insert(
+            "ds-2".to_string(),
+            BaseSchedule {
+                refresh_seconds: 60,
+                ..BaseSchedule::default()
+            },
+        );
+        state.rate_limit_backoff = 20;
+        state.last_backoff_interval = 20;
+        state.rate_limit_message =
+            Some("Notion API rate limited (HTTP 429, rate_limited)".to_string());
+        state.last_interval_seconds = 0;
+
+        let idle = ScriptedTransport::new(Vec::new());
+        let output = run_fetch_with(token, &ctx, &idle, &mut state);
+        assert!(idle.requests().is_empty());
+        assert_eq!(output.next_refresh_seconds, Some(20));
+        let sections = output.sections.as_ref().unwrap();
+        assert_eq!(sections.len(), 2);
+
+        // Base with metadata but no cached pages: previous error shown.
+        assert_eq!(sections[0].title, "Tasks");
+        let error0 = sections[0].error.as_deref().unwrap();
+        assert!(error0.contains("HTTP 500"));
+        assert!(sections[0].items.is_empty());
+
+        // Base without metadata: rate-limit error text.
+        assert_eq!(sections[1].title, "Projects");
+        let error1 = sections[1].error.as_deref().unwrap();
+        assert!(error1.contains("429"));
+        assert!(error1.contains("retry in 20s"));
+        assert!(sections[1].items.is_empty());
+    }
+
+    #[test]
+    fn repeated_429_after_resume_keeps_backing_off_then_recovers() {
+        let mut state = PluginState::default();
+        let ctx = context(json!({ "selected_bases": ["ds-1"] }));
+        let c1 = ScriptedTransport::new(vec![
+            users_me_ok(),
+            search_ok(vec![ds_entry("ds-1", "Tasks", true)]),
+            query_ok(vec![page_json("p1", "Alpha", None, None)]),
+        ]);
+        let out1 = run_fetch_with("token", &ctx, &c1, &mut state);
+        assert_eq!(out1.next_refresh_seconds, Some(60));
+        let rate_body = json!({
+            "object": "error",
+            "status": 429,
+            "code": "rate_limited",
+            "message": "Rate limited"
+        });
+
+        let c2 = ScriptedTransport::new(vec![MockReply::JsonWithHeader(
+            429,
+            rate_body.clone(),
+            "retry-after",
+            "12",
+        )]);
+        let out2 = run_fetch_with("token", &ctx, &c2, &mut state);
+        assert_eq!(c2.requests().len(), 1);
+        assert_eq!(out2.next_refresh_seconds, Some(12));
+        assert_eq!(state.rate_limit_backoff, 12);
+        let s2 = &out2.sections.as_ref().unwrap()[0];
+        assert_eq!(s2.items[0].text, "Alpha");
+        assert!(s2
+            .summary
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("retry in 12s"));
+
+        // Backoff expires -> same due base is retried and hits a second 429.
+        let c3 = ScriptedTransport::new(vec![MockReply::JsonWithHeader(
+            429,
+            rate_body,
+            "retry-after",
+            "25",
+        )]);
+        let out3 = run_fetch_with("token", &ctx, &c3, &mut state);
+        assert_eq!(c3.requests().len(), 1);
+        assert_eq!(out3.next_refresh_seconds, Some(25));
+        assert_eq!(state.rate_limit_backoff, 25);
+        let s3 = &out3.sections.as_ref().unwrap()[0];
+        assert_eq!(s3.items.len(), 1);
+        assert!(s3
+            .summary
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("retry in 25s"));
+
+        let c4 = ScriptedTransport::new(vec![query_ok(vec![page_json(
+            "p1",
+            "Updated 1",
+            None,
+            None,
+        )])]);
+        let out4 = run_fetch_with("token", &ctx, &c4, &mut state);
+        assert_eq!(c4.requests().len(), 1);
+        assert_eq!(state.rate_limit_backoff, 0);
+        assert_eq!(out4.next_refresh_seconds, Some(60));
+        let s4 = &out4.sections.as_ref().unwrap()[0];
+        assert_eq!(s4.items[0].text, "Updated 1");
+        assert_eq!(s4.summary.as_ref().unwrap().tone, Tone::Neutral);
     }
 }
