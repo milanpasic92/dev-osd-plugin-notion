@@ -32,7 +32,9 @@ pub enum ApiError {
     },
     /// HTTP 404 (object not found or not shared with the integration).
     NotFound { code: String, message: String },
-    /// HTTP 429 (rate limited); `retry_after` is the parsed `Retry-After` header in seconds.
+    /// HTTP 429 (rate limited). `retry_after` is the parsed `Retry-After` header when it is a
+    /// decimal number of seconds (the form Notion sends); RFC 7231 HTTP-date values are not
+    /// converted (no clock access in the WASM sandbox) and yield `None`.
     RateLimited {
         retry_after: Option<u64>,
         code: String,
@@ -375,6 +377,12 @@ fn truncate_message(message: &str) -> String {
     out
 }
 
+/// Parses a `Retry-After` header value.
+///
+/// Only the decimal-seconds form (for example `Retry-After: 17`) is supported. RFC 7231 also
+/// allows an HTTP-date (`Retry-After: Wed, 21 Oct 2026 07:28:00 GMT`); converting that to a
+/// relative delay needs the current wall clock, which the WASM sandbox does not provide, so
+/// HTTP-date values are deliberately ignored (`None`).
 fn parse_retry_after(value: &str) -> Option<u64> {
     value.trim().parse::<u64>().ok()
 }
@@ -577,7 +585,8 @@ mod tests {
 
         let transport = MockTransport::ok(r#"{"object":"list","results":[]}"#);
         let client = NotionClient::new("tok", &transport);
-        let body = serde_json::json!({"page_size": 10, "filter_properties": ["Name"]});
+        // `filter_properties` is a query parameter only (the POST body schema forbids it).
+        let body = serde_json::json!({"page_size": 10});
         let _ = client
             .query_data_source_with_params("ds1", &body, &[("filter_properties", "Name")])
             .unwrap();
@@ -598,6 +607,8 @@ mod tests {
         assert!(request.body.is_some());
         let sent: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(sent, body);
+        assert!(sent.get("filter_properties").is_none());
+        assert!(!request.url.contains("filter_properties%5B%5D"));
     }
 
     #[test]
@@ -675,6 +686,21 @@ mod tests {
         let empty = map_http_error(502, "", None);
         assert!(matches!(empty, ApiError::Http { status: 502, .. }));
         assert!(empty.to_string().contains("bad_gateway"));
+    }
+
+    #[test]
+    fn http_date_retry_after_is_ignored_by_design() {
+        // Documented limitation: only decimal-seconds Retry-After is converted.
+        let error = map_http_error(
+            429,
+            r#"{"object":"error","status":429,"code":"rate_limited","message":"Rate limited"}"#,
+            Some("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        match &error {
+            ApiError::RateLimited { retry_after, .. } => assert_eq!(*retry_after, None),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(!error.to_string().contains("retry after"));
     }
 
     #[test]

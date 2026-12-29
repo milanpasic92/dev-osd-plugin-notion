@@ -8,9 +8,10 @@
 //! on fetch. When the token secret is present the plugin calls `GET /v1/users/me` with the
 //! pinned `Notion-Version` header. A 401/403 response shows an "Invalid Notion token" error
 //! view; a 2xx response shows a connected summary. The validated result is cached in plugin
-//! memory for the worker lifetime, keyed by a hash of the token (the token itself is never
-//! stored in the cache), so later refreshes do not call `/users/me` again. A token change
-//! changes the fingerprint and triggers re-validation; a worker restart clears the cache.
+//! memory for the worker lifetime, keyed by a non-cryptographic fingerprint of the token (the
+//! token itself is never stored in the cache), so later refreshes do not call `/users/me`
+//! again. A token change changes the fingerprint and triggers re-validation; a worker restart
+//! clears the cache.
 //!
 //! Pinned Notion API version: see [`api::NOTION_VERSION`] (`2026-12-01`). See README for the
 //! 2025-09-03 data-source split implications.
@@ -66,7 +67,9 @@ fn cache_set(entry: CachedConnection) {
     }
 }
 
-/// FNV-1a 64-bit fingerprint used to detect token changes without keeping the token in memory.
+/// Non-cryptographic FNV-1a 64-bit fingerprint used only to detect token changes without
+/// keeping the token in memory (not a security primitive; collision resistance is not needed
+/// for this cache-key check because the token is re-read from the secret store each fetch).
 fn token_fingerprint(token: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in token.as_bytes() {

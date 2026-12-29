@@ -69,8 +69,8 @@ refresh after it is set or changed:
 - **Network/host/API errors:** shown as `Could not reach Notion: ...` and retried on the next
   refresh.
 - **Caching:** the validation result (valid or 401/403 invalid) is cached in plugin memory for
-  the worker lifetime, keyed by a non-reversible fingerprint of the token; the token itself is
-  never kept in the cache. Later refreshes do not call `/users/me` again. Changing the token in
+  the worker lifetime, keyed by a non-cryptographic fingerprint (FNV-1a) of the token; the token
+  itself is never kept in the cache. Later refreshes do not call `/users/me` again. Changing the token in
   settings changes the fingerprint and re-validates; restarting the plugin worker clears the
   cache.
 
@@ -89,7 +89,8 @@ refresh after it is set or changed:
   are logged; never the token or `Authorization` header.
 - **Notion rate limits:** per-connection limits apply (~180 requests/min on most plans, ~3 req/s
   for data source queries on some endpoints); HTTP `429` includes `Retry-After`, which the API
-  client surfaces as `ApiError::RateLimited { retry_after, .. }`.
+  client surfaces as `ApiError::RateLimited { retry_after, .. }` for the decimal-seconds form
+  (RFC 7231 HTTP-date values are ignored because WASM has no wall clock).
 
 ## Pinned Notion API version and endpoint notes
 
@@ -137,8 +138,11 @@ Prerequisites: Rust **1.100.0** with the `wasm32-unknown-unknown` target (pinned
 
 ```powershell
 rustup toolchain install 1.100.0 --target wasm32-unknown-unknown
-cargo install --git https://github.com/milanpasic92/dev-osd-plugin-sdk --path cli
+cargo install --git https://github.com/milanpasic92/dev-osd-plugin-sdk cargo-devosd
 ```
+
+(Alternative from a local clone: `git clone https://github.com/milanpasic92/dev-osd-plugin-sdk`
+then `cargo install --path dev-osd-plugin-sdk\cli`.)
 
 The crate depends on the SDK via a pinned git revision in `Cargo.toml`
 (`rev = "3f03bc3cb8b372209d39707a749b817ef7234560"`); `Cargo.lock` is committed for
