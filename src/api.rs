@@ -202,6 +202,11 @@ impl<'a, T: HttpTransport> NotionClient<'a, T> {
         UserMe::from_value(&value)
     }
 
+    /// `POST /v1/search` — searches pages and data sources by title (pinned API version).
+    pub fn search(&self, body: &Value) -> Result<Value, ApiError> {
+        self.request("POST", &search_path(), Some(body))
+    }
+
     /// `GET /v1/databases/{database_id}` — retrieves the database container (lists `data_sources`).
     pub fn retrieve_database(&self, database_id: &str) -> Result<Value, ApiError> {
         self.request("GET", &database_path(database_id), None)
@@ -239,6 +244,11 @@ impl<'a, T: HttpTransport> NotionClient<'a, T> {
 /// Path of `GET /v1/users/me`.
 pub fn users_me_path() -> String {
     "/users/me".to_string()
+}
+
+/// Path of `POST /v1/search`.
+pub fn search_path() -> String {
+    "/search".to_string()
 }
 
 /// Path of `GET /v1/databases/{database_id}`.
@@ -562,6 +572,41 @@ mod tests {
             user.workspace_id.as_deref(),
             Some("0d1e2f3a-4b5c-6d7e-8f90-a1b2c3d4e5f6")
         );
+    }
+
+    #[test]
+    fn search_sends_pinned_headers_and_body() {
+        let transport = MockTransport::ok(r#"{"object":"list","results":[],"has_more":false,"next_cursor":null}"#);
+        let client = NotionClient::new("secret-test-token", &transport);
+        let body = serde_json::json!({
+            "filter": { "property": "object", "value": "data_source" },
+            "page_size": 100
+        });
+        let response = client.search(&body).unwrap();
+        assert_eq!(response["object"], "list");
+
+        let request = transport.request();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.url, "https://api.notion.com/v1/search");
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Notion-Version")
+                .map(|(_, value)| value.as_str()),
+            Some(NOTION_VERSION)
+        );
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Content-Type")
+                .map(|(_, value)| value.as_str()),
+            Some("application/json")
+        );
+        let sent: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(sent, body);
+        assert_eq!(search_path(), "/search");
     }
 
     #[test]

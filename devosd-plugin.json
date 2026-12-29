@@ -9,7 +9,7 @@
       "notion_token"
     ]
   },
-  "description": "Notion integration for DevOsd: validates your Internal Integration Token and lays the groundwork for Notion database tables in the OSD.",
+  "description": "Notion integration for DevOsd: validates your Internal Integration Token, discovers Notion databases, and renders selected databases as OSD tables.",
   "entry": "plugin.wasm",
   "homepage": "https://github.com/milanpasic92/dev-osd-plugin-notion",
   "id": "notion",

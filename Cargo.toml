@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # Reproducibility: pin the SDK to an exact commit (no release tag exists yet).
-devosd = { package = "dev-osd-plugin-sdk", git = "https://github.com/milanpasic92/dev-osd-plugin-sdk", rev = "3f03bc3cb8b372209d39707a749b817ef7234560" }
+devosd = { package = "dev-osd-plugin-sdk", git = "https://github.com/milanpasic92/dev-osd-plugin-sdk", rev = "b8b3424f9ababcf2691185a7f595c2a89c5b9c26" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
