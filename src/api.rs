@@ -19,7 +19,7 @@ pub const NOTION_VERSION: &str = "2026-12-01";
 /// Notion API base URL (host `api.notion.com`).
 pub const NOTION_BASE_URL: &str = "https://api.notion.com/v1";
 /// `User-Agent` sent with every request.
-pub const USER_AGENT: &str = "DevOsd-Notion-Plugin/0.1.0";
+pub const USER_AGENT: &str = "DevOsd-Notion-Plugin/0.2.0";
 /// Default global backoff when a `429` has no usable `Retry-After` (HTTP-date / missing).
 pub const DEFAULT_RETRY_AFTER_SECONDS: u64 = 60;
 /// Minimum global backoff for a `429` (in seconds).

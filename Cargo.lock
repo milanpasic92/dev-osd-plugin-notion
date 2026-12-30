@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dev-osd-plugin-notion"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dev-osd-plugin-sdk",
  "serde",
@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "dev-osd-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/milanpasic92/dev-osd-plugin-sdk?rev=b8b3424f9ababcf2691185a7f595c2a89c5b9c26#b8b3424f9ababcf2691185a7f595c2a89c5b9c26"
+source = "git+https://github.com/milanpasic92/dev-osd-plugin-sdk?rev=34578b110d94559140390f86d9b8929c6f37535c#34578b110d94559140390f86d9b8929c6f37535c"
 dependencies = [
  "dev-osd-plugin-sdk-macros",
  "dev-osd-plugin-sdk-manifest",
@@ -25,7 +25,7 @@ dependencies = [
 [[package]]
 name = "dev-osd-plugin-sdk-macros"
 version = "0.1.0"
-source = "git+https://github.com/milanpasic92/dev-osd-plugin-sdk?rev=b8b3424f9ababcf2691185a7f595c2a89c5b9c26#b8b3424f9ababcf2691185a7f595c2a89c5b9c26"
+source = "git+https://github.com/milanpasic92/dev-osd-plugin-sdk?rev=34578b110d94559140390f86d9b8929c6f37535c#34578b110d94559140390f86d9b8929c6f37535c"
 dependencies = [
  "dev-osd-plugin-sdk-manifest",
  "proc-macro2",
@@ -37,7 +37,7 @@ dependencies = [
 [[package]]
 name = "dev-osd-plugin-sdk-manifest"
 version = "0.1.0"
-source = "git+https://github.com/milanpasic92/dev-osd-plugin-sdk?rev=b8b3424f9ababcf2691185a7f595c2a89c5b9c26#b8b3424f9ababcf2691185a7f595c2a89c5b9c26"
+source = "git+https://github.com/milanpasic92/dev-osd-plugin-sdk?rev=34578b110d94559140390f86d9b8929c6f37535c#34578b110d94559140390f86d9b8929c6f37535c"
 dependencies = [
  "serde",
  "serde_json",
