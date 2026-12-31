@@ -1,21 +1,17 @@
-//! Per-base (data source) table settings, dynamic settings schema generation, row rendering,
-//! sort/filter DSL parsing and query planning, section building and refresh scheduling math.
+//! Plugin configuration parsing, row rendering, sort/filter query planning, section building,
+//! change markers and refresh scheduling math.
 
-use crate::discovery::{DataSourceMeta, DiscoveredBase, PropertyMeta};
+use crate::discovery::{DataSourceMeta, PropertyMeta};
 use crate::model::Page;
-use devosd::{
-    Context, Highlight, Item, PluginOutput, Section, SelectOption, SettingField, SettingType,
-    Summary, Tone, View, MAX_SETTINGS_FIELDS,
-};
+use devosd::{Context, Highlight, Item, PluginOutput, Section, Summary, Tone, View};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Secret key of the Notion integration token (manifest + dynamic schema + settings input key).
+/// Secret key of the Notion integration token (manifest bootstrap setting + Credential Manager).
 pub const TOKEN_SECRET_KEY: &str = "notion_token";
-/// Key of the dynamic multiselect of selected data sources.
-pub const SELECTED_BASES_KEY: &str = "selected_bases";
-/// Default row template (placeholders: `{title}`, `{status}`, `{date}`).
-pub const DEFAULT_TEMPLATE: &str = "{title}  {status}  {date}";
+/// Stored plugin settings key holding the custom settings page configuration (JSON value or JSON
+/// string). Settings page writes this key via bridge `settings.set`.
+pub const CONFIG_KEY: &str = "notion_config";
 /// Default per-base row limit.
 pub const DEFAULT_LIMIT: u64 = 5;
 /// Minimum per-base row limit (clamped).
@@ -33,29 +29,18 @@ pub const MIN_NEXT_REFRESH_SECONDS: u64 = 10;
 /// Maximum plugin `nextRefreshSeconds` (host clamp is also 3600).
 pub const MAX_NEXT_REFRESH_SECONDS: u64 = 3600;
 /// Maximum number of selected bases rendered/configured at once.
-///
-/// The 64-field dynamic schema cap fits token + `selected_bases` + 8 fields per base for at most
-/// 7 bases (2 + 7 * 8 = 58 fields).
 pub const MAX_SELECTED_BASES: usize = 7;
+/// Maximum number of sorts sent per base query (Notion query `sorts` array).
+pub const MAX_SORTS_PER_BASE: usize = 4;
+/// Maximum number of AND filters sent per base query.
+pub const MAX_FILTERS_PER_BASE: usize = 16;
 /// Maximum rendered row text length in Unicode scalar values (including the ellipsis).
 pub const ROW_MAX_CHARS: usize = 120;
-/// Maximum template setting length in Unicode scalar values.
-pub const MAX_TEMPLATE_CHARS: usize = 500;
-/// Maximum raw JSON filter text size in bytes.
-pub const MAX_FILTER_JSON_BYTES: usize = 8192;
-/// Maximum dynamic schema field description length (host validation limit).
-pub const MAX_DESCRIPTION_CHARS: usize = 500;
 /// Target serialized output budget (60 KiB, leaving 4 KiB headroom below the 64 KiB host cap).
 pub const OUTPUT_BUDGET_BYTES: usize = 60 * 1024;
 /// Hard host output JSON cap (only used by tests/documentation; the plugin targets
 /// [`OUTPUT_BUDGET_BYTES`]).
 pub const HOST_OUTPUT_LIMIT_BYTES: usize = 65_536;
-/// Maximum `_columns` description length (property list is truncated to fit).
-pub const COLUMNS_DESCRIPTION_CHARS: usize = 200;
-/// Maximum dynamic schema field label length.
-pub const MAX_LABEL_CHARS: usize = 120;
-/// Maximum option value/label length.
-pub const MAX_OPTION_CHARS: usize = 120;
 /// Maximum section title length (also enforced by the SDK/host).
 pub const MAX_SECTION_TITLE_CHARS: usize = 64;
 /// Number of successful renders a change marker (added/changed/removed) stays visible.
@@ -66,49 +51,35 @@ pub const MAX_SECTION_ROWS: usize = 64;
 pub const MAX_SECTION_ERROR_CHARS: usize = 240;
 /// Prefix of a transient removed-row marker item.
 pub const REMOVED_ROW_PREFIX: &str = "\u{2212} ";
-/// Per-base setting suffixes (after `base_<sanitized id>_`).
-pub const SUFFIX_TITLE: &str = "title";
-pub const SUFFIX_COLUMNS: &str = "columns";
-pub const SUFFIX_TEMPLATE: &str = "template";
-pub const SUFFIX_SORT: &str = "sort";
-pub const SUFFIX_FILTER: &str = "filter";
-pub const SUFFIX_LIMIT: &str = "limit";
-pub const SUFFIX_REFRESH: &str = "refresh";
-pub const SUFFIX_SECTION: &str = "section";
-
-const BASE_KEY_PREFIX: &str = "base_";
+/// Maximum length of sanitized stable section IDs / config strings.
 const MAX_KEY_LEN: usize = 64;
-const MAX_KEY_ID_BYTES: usize = MAX_KEY_LEN - BASE_KEY_PREFIX.len() - 1 - 8; // 50
 
-/// Token field description (same wording as the manifest bootstrap setting).
-pub const TOKEN_DESCRIPTION: &str = "Stored in Windows Credential Manager (never in config.json or logs). Databases and pages must be shared with the integration (Notion page menu -> Connections -> Connect to).";
-
-/// One selected data source with its stable, schema-valid settings key prefix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectedBase {
-    /// Data source ID from the `selected_bases` setting.
-    pub id: String,
-    /// Sanitized lowercase ID fragment used in `base_<prefix>_<suffix>` keys.
-    pub key_prefix: String,
+/// Parsed plugin configuration from the `notion_config` setting.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PluginConfig {
+    /// Selected bases in display order (capped at [`MAX_SELECTED_BASES`]).
+    pub bases: Vec<BaseConfig>,
+    /// Number of selected bases ignored above the cap.
+    pub ignored_bases: usize,
 }
 
-/// One base's parsed settings (before/independent of data source metadata).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One base's parsed settings (independent of data source metadata).
+#[derive(Debug, Clone, PartialEq)]
 pub struct BaseConfig {
     /// Data source ID.
     pub id: String,
-    /// Settings key prefix (sanitized lowercase data source ID).
-    pub key_prefix: String,
+    /// Cached display title from the settings page (`""` when absent).
+    pub title: String,
     /// Configured title property name (`""` = fallback to first title-typed property).
     pub title_property: String,
-    /// Ordered property names for column rendering when the template is empty.
+    /// Ordered enabled non-title property names (ignored when `columns_configured` is false).
     pub columns: Vec<String>,
-    /// Row template (`""` explicitly cleared -> columns/default template).
-    pub template: String,
-    /// Sort setting (`Property asc|desc` or empty).
-    pub sort: String,
-    /// Filter setting (`Property=value` or raw JSON object or empty).
-    pub filter: String,
+    /// Whether `columns` was explicitly configured (an empty explicit list = title only).
+    pub columns_configured: bool,
+    /// Ordered sorts (max [`MAX_SORTS_PER_BASE`]).
+    pub sorts: Vec<SortSpec>,
+    /// AND-combined filters (max [`MAX_FILTERS_PER_BASE`]).
+    pub filters: Vec<FilterSpec>,
     /// Clamped row limit (1..=50).
     pub limit: u64,
     /// Clamped refresh interval in seconds (10..=300).
@@ -117,13 +88,23 @@ pub struct BaseConfig {
     pub section_title_setting: String,
 }
 
-/// Parsed sort setting.
+/// One parsed sort (`{ property, direction }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortSpec {
-    /// Exact property name from the data source schema.
+    /// Exact property name.
     pub property: String,
     /// Sort direction.
     pub direction: SortDirection,
+}
+
+/// One parsed filter (`{ property, value }`) mapped by the property's schema type at query time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterSpec {
+    /// Exact property name.
+    pub property: String,
+    /// Filter value (string for text/select/status/date/multi_select/relation/people, bool for
+    /// checkbox, number for number/unique_id, or numeric/boolean strings accepted by the mapper).
+    pub value: Value,
 }
 
 /// Sort direction mapping to Notion (`ascending` / `descending`).
@@ -224,11 +205,6 @@ pub struct BaseSchedule {
     pub markers: BaseMarkers,
 }
 
-/// Returns the stable setting key for one per-base field.
-pub fn base_field_key(key_prefix: &str, suffix: &str) -> String {
-    format!("{BASE_KEY_PREFIX}{key_prefix}_{suffix}")
-}
-
 /// Clamps a numeric setting value (round to nearest integer) into `min..=max`; missing /
 /// non-numeric / non-finite values fall back to `default`.
 pub fn clamp_number_setting(value: Option<f64>, default: u64, min: u64, max: u64) -> u64 {
@@ -245,200 +221,254 @@ pub fn clamp_number_setting(value: Option<f64>, default: u64, min: u64, max: u64
     }
 }
 
-/// Trims, drops empties, deduplicates preserving order and caps the selected base IDs, then
-/// assigns unique schema-valid key prefixes. Returns `(selected, ignored_count)`.
-pub fn select_bases(raw: &[String], max_bases: usize) -> (Vec<SelectedBase>, usize) {
-    let mut ids = Vec::new();
+fn numeric_field(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+/// Parses the plugin configuration from input `settings.notion_config` (object or JSON string).
+/// Old v0.1.0 keys (`selected_bases`, `base_*_*`, `_template`, ...) are ignored cleanly; a
+/// malformed `notion_config` returns a clear error message so the host/user can fix it in Open
+/// settings.
+pub fn parse_plugin_config(ctx: &Context) -> Result<PluginConfig, String> {
+    let Some(raw) = ctx.get(CONFIG_KEY) else {
+        return Ok(PluginConfig::default());
+    };
+    if raw.is_null() {
+        return Ok(PluginConfig::default());
+    }
+    let value: Value = match raw {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                return Ok(PluginConfig::default());
+            }
+            serde_json::from_str(text)
+                .map_err(|error| format!("{CONFIG_KEY} is not valid JSON: {error}"))?
+        }
+        Value::Object(_) => raw.clone(),
+        _ => return Err(format!("{CONFIG_KEY} must be a JSON object or JSON string")),
+    };
+    parse_config_value(&value)
+}
+
+fn parse_config_value(value: &Value) -> Result<PluginConfig, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{CONFIG_KEY} must be a JSON object"))?;
+    let Some(raw_bases) = object.get("bases") else {
+        // Cleanly ignore legacy v0.1.0 dynamic settings keys (`selected_bases`, `base_*`).
+        return Ok(PluginConfig::default());
+    };
+    if raw_bases.is_null() {
+        return Ok(PluginConfig::default());
+    }
+    let raw_bases = raw_bases
+        .as_array()
+        .ok_or_else(|| format!("{CONFIG_KEY}.bases must be an array"))?;
+
+    let mut bases = Vec::new();
     let mut seen = BTreeSet::new();
-    for item in raw {
-        let id = item.trim();
-        if id.is_empty() {
+    let mut ignored_bases = 0usize;
+    for item in raw_bases {
+        let Some(base) = parse_base_value(item) else {
             continue;
-        }
-        if seen.insert(id.to_string()) {
-            ids.push(id.to_string());
-        }
-    }
-    let ignored = ids.len().saturating_sub(max_bases);
-    ids.truncate(max_bases);
-
-    // Collision suffixes are deterministic functions of the data source ID (never selection
-    // order): if several IDs sanitize to the same base prefix, every member of that group gets
-    // a stable hash suffix.
-    let mut base_counts: HashMap<String, usize> = HashMap::new();
-    for id in &ids {
-        let base = normalized_key_base(id);
-        *base_counts.entry(base).or_insert(0) += 1;
-    }
-
-    let mut used = BTreeSet::new();
-    let mut selected = Vec::with_capacity(ids.len());
-    for id in ids {
-        let base = normalized_key_base(&id);
-        let collides = base_counts.get(&base).copied().unwrap_or(0) > 1;
-        let mut candidate = if collides {
-            prefixed_with_id_hash(&base, &id, 0)
-        } else {
-            base.clone()
         };
-        let mut salt = 1u64;
-        while used.contains(&candidate) {
-            candidate = prefixed_with_id_hash(&base, &id, salt);
-            salt = salt.wrapping_add(1);
-        }
-        used.insert(candidate.clone());
-        selected.push(SelectedBase {
-            id,
-            key_prefix: candidate,
-        });
-    }
-    (selected, ignored)
-}
-
-fn normalized_key_base(id: &str) -> String {
-    let base = sanitize_key_part(id);
-    if base.is_empty() {
-        "data-source".to_string()
-    } else {
-        base
-    }
-}
-
-fn prefixed_with_id_hash(base: &str, id: &str, salt: u64) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in id.trim().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash ^= salt;
-    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    let suffix = format!("-{hash:016x}");
-    let available = MAX_KEY_ID_BYTES.saturating_sub(suffix.len());
-    let mut candidate = truncate_chars(base, available);
-    if candidate.is_empty() {
-        candidate = "data-source".to_string();
-    }
-    candidate.push_str(&suffix);
-    candidate
-}
-
-fn sanitize_key_part(id: &str) -> String {
-    let lowered = id.trim().to_ascii_lowercase();
-    let mut out = String::new();
-    for ch in lowered.chars() {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-' {
-            out.push(ch);
-        } else {
-            out.push('-');
-        }
-        if out.len() >= MAX_KEY_ID_BYTES {
-            break;
-        }
-    }
-    out
-}
-
-/// Reads and clamps one base's settings from the plugin input (applying schema defaults when
-/// keys are missing).
-pub fn parse_base_config(ctx: &Context, base: &SelectedBase) -> BaseConfig {
-    let key = |suffix: &str| base_field_key(&base.key_prefix, suffix);
-
-    let title_property = ctx
-        .get(&key(SUFFIX_TITLE))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let mut columns = Vec::new();
-    let mut seen_columns = BTreeSet::new();
-    for column in ctx.string_list(&key(SUFFIX_COLUMNS)) {
-        let trimmed = column.trim();
-        if trimmed.is_empty() {
+        if !seen.insert(base.id.clone()) {
             continue;
         }
-        if seen_columns.insert(trimmed.to_string()) {
-            columns.push(trimmed.to_string());
+        if bases.len() >= MAX_SELECTED_BASES {
+            ignored_bases += 1;
+            continue;
+        }
+        bases.push(base);
+    }
+    Ok(PluginConfig {
+        bases,
+        ignored_bases,
+    })
+}
+
+fn parse_base_value(value: &Value) -> Option<BaseConfig> {
+    let object = value.as_object()?;
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let title = object
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let title_property = object
+        .get("title_property")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let (columns, columns_configured) = match object.get("columns") {
+        Some(Value::Array(items)) => {
+            let mut columns = Vec::new();
+            let mut seen = BTreeSet::new();
+            for item in items {
+                let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty()) else {
+                    continue;
+                };
+                if seen.insert(name.to_string()) {
+                    columns.push(name.to_string());
+                }
+            }
+            (columns, true)
+        }
+        _ => (Vec::new(), false),
+    };
+
+    let mut sorts = Vec::new();
+    let mut seen_sorts = BTreeSet::new();
+    if let Some(items) = object.get("sorts").and_then(Value::as_array) {
+        for item in items {
+            let Some(sort) = item.as_object() else {
+                continue;
+            };
+            let Some(property) = sort
+                .get("property")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let direction = match sort
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "asc" | "ascending" => SortDirection::Ascending,
+                "desc" | "descending" => SortDirection::Descending,
+                _ => continue,
+            };
+            if sorts.len() >= MAX_SORTS_PER_BASE || !seen_sorts.insert(property.to_string()) {
+                continue;
+            }
+            sorts.push(SortSpec {
+                property: property.to_string(),
+                direction,
+            });
         }
     }
 
-    let template = ctx
-        .get(&key(SUFFIX_TEMPLATE))
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_TEMPLATE)
-        .trim()
-        .to_string();
-    let template = truncate_chars(&template, MAX_TEMPLATE_CHARS);
-
-    let sort = ctx
-        .get(&key(SUFFIX_SORT))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let filter = ctx
-        .get(&key(SUFFIX_FILTER))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let mut filters = Vec::new();
+    if let Some(items) = object.get("filters").and_then(Value::as_array) {
+        for item in items {
+            let Some(filter) = item.as_object() else {
+                continue;
+            };
+            let Some(property) = filter
+                .get("property")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let Some(raw_value) = filter.get("value") else {
+                continue;
+            };
+            let value = match raw_value {
+                Value::Null => continue,
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    Value::String(trimmed.to_string())
+                }
+                Value::Bool(flag) => Value::Bool(*flag),
+                Value::Number(number) => Value::Number(number.clone()),
+                _ => continue,
+            };
+            if filters.len() >= MAX_FILTERS_PER_BASE {
+                break;
+            }
+            filters.push(FilterSpec {
+                property: property.to_string(),
+                value,
+            });
+        }
+    }
 
     let limit = clamp_number_setting(
-        ctx.get(&key(SUFFIX_LIMIT)).and_then(Value::as_f64),
+        numeric_field(object.get("limit")),
         DEFAULT_LIMIT,
         MIN_LIMIT,
         MAX_LIMIT,
     );
     let refresh_seconds = clamp_number_setting(
-        ctx.get(&key(SUFFIX_REFRESH)).and_then(Value::as_f64),
+        numeric_field(object.get("refresh_seconds")),
         DEFAULT_REFRESH_SECONDS,
         MIN_REFRESH_SECONDS,
         MAX_REFRESH_SECONDS,
     );
-    let section_title_setting = ctx
-        .get(&key(SUFFIX_SECTION))
+    let section_title_setting = object
+        .get("section_title")
         .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or("")
-        .trim()
         .to_string();
 
-    BaseConfig {
-        id: base.id.clone(),
-        key_prefix: base.key_prefix.clone(),
+    Some(BaseConfig {
+        id,
+        title,
         title_property,
         columns,
-        template,
-        sort,
-        filter,
+        columns_configured,
+        sorts,
+        filters,
         limit,
         refresh_seconds,
         section_title_setting,
+    })
+}
+
+fn hash_update(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
 }
 
 /// FNV-1a fingerprint of the query-affecting settings of a base (title property, columns,
-/// template, sort, filter, limit). Changing these forces an immediate refresh of that base;
-/// section title and refresh interval changes render from cache / adjust the schedule.
+/// sorts, filters, limit). Changing these forces an immediate refresh of that base; section
+/// title and refresh interval changes render from cache / adjust the schedule.
 pub fn config_fingerprint(config: &BaseConfig) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    fn update(hash: &mut u64, bytes: &[u8]) {
-        for byte in bytes {
-            *hash ^= u64::from(*byte);
-            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        *hash ^= 0xff;
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    update(&mut hash, config.id.as_bytes());
-    update(&mut hash, config.title_property.as_bytes());
+    hash_update(&mut hash, config.id.as_bytes());
+    hash_update(&mut hash, config.title_property.as_bytes());
+    hash_update(&mut hash, &[u8::from(config.columns_configured)]);
     for column in &config.columns {
-        update(&mut hash, column.as_bytes());
+        hash_update(&mut hash, column.as_bytes());
     }
-    update(&mut hash, config.template.as_bytes());
-    update(&mut hash, config.sort.as_bytes());
-    update(&mut hash, config.filter.as_bytes());
-    update(&mut hash, &config.limit.to_le_bytes());
+    for sort in &config.sorts {
+        hash_update(&mut hash, sort.property.as_bytes());
+        hash_update(&mut hash, sort.direction.as_notion().as_bytes());
+    }
+    for filter in &config.filters {
+        hash_update(&mut hash, filter.property.as_bytes());
+        hash_update(&mut hash, filter.value.to_string().as_bytes());
+    }
+    hash_update(&mut hash, &config.limit.to_le_bytes());
     hash
 }
 
@@ -497,7 +527,8 @@ fn fallback_title(id: &str) -> String {
 }
 
 /// Resolves the section title: explicit setting, else discovered title, else metadata title,
-/// else `Notion <short id>`; collapsed and truncated to 64 chars.
+/// else the title cached in config, else `Notion <short id>`; collapsed and truncated to 64
+/// chars.
 pub fn resolved_section_title(
     config: &BaseConfig,
     discovered_title: &str,
@@ -510,7 +541,20 @@ pub fn resolved_section_title(
             return truncate_chars(&collapsed, MAX_SECTION_TITLE_CHARS);
         }
     }
-    base_display_title(&config.id, discovered_title, meta)
+    let discovered = base_display_title(&config.id, discovered_title, meta);
+    let has_discovered = !discovered_title.trim().is_empty()
+        || meta.is_some_and(|meta| !meta.title.trim().is_empty());
+    if has_discovered {
+        return discovered;
+    }
+    let cached = config.title.trim();
+    if !cached.is_empty() {
+        let collapsed = collapse_whitespace(cached);
+        if !collapsed.is_empty() {
+            return truncate_chars(&collapsed, MAX_SECTION_TITLE_CHARS);
+        }
+    }
+    discovered
 }
 
 /// Stable section id `base-<sanitized id>` (1..=64 chars `[A-Za-z0-9._-]`).
@@ -531,237 +575,6 @@ pub fn section_id_for_base(id: &str) -> String {
     } else {
         out
     }
-}
-
-/// Builds the dynamic settings schema: token, `selected_bases` (when options exist), and per-base
-/// fields for the selected bases that have metadata. Fallback fields omit the `_title` select
-/// when metadata is unavailable so select/multiselect options are never empty.
-pub fn build_settings_schema(
-    entries: &[DiscoveredBase],
-    selected: &[SelectedBase],
-    metadata: &HashMap<String, DataSourceMeta>,
-) -> Vec<SettingField> {
-    let mut schema = vec![token_field()];
-
-    if !entries.is_empty() {
-        let mut options = Vec::new();
-        let mut seen_values = BTreeSet::new();
-        for entry in entries {
-            let value = entry.id.trim();
-            if value.is_empty() || value.chars().count() > MAX_OPTION_CHARS {
-                continue;
-            }
-            if !seen_values.insert(value.to_string()) {
-                continue;
-            }
-            let label = truncate_chars(&option_label(entry), MAX_OPTION_CHARS);
-            if label.is_empty() {
-                continue;
-            }
-            options.push(SelectOption::new(value, label));
-        }
-        if !options.is_empty() {
-            schema.push(
-                SettingField::new(
-                    SELECTED_BASES_KEY,
-                    "Notion databases",
-                    SettingType::Multiselect,
-                )
-                    .with_default(json!([]))
-                    .with_options(options)
-                    .with_description(truncate_chars(
-                        "Databases (data sources) to show as OSD sections. Up to 7 selected bases are shown in the order selected; extra selections are ignored.",
-                        MAX_DESCRIPTION_CHARS,
-                    )),
-            );
-        }
-    }
-
-    for base in selected {
-        let meta = metadata.get(&base.id);
-        let discovered_title = entries
-            .iter()
-            .find(|entry| entry.id == base.id)
-            .map(|entry| entry.title.as_str())
-            .unwrap_or("");
-        let display_title = base_display_title(&base.id, discovered_title, meta);
-        let label_base = truncate_chars(&collapse_whitespace(&display_title), 70);
-        let key = |suffix: &str| base_field_key(&base.key_prefix, suffix);
-
-        if let Some(meta) = meta {
-            let options = title_select_options(meta);
-            if let Some(first) = options.first().map(|option| option.value.clone()) {
-                schema.push(
-                    SettingField::new(
-                        key(SUFFIX_TITLE),
-                        truncate_chars(&format!("{label_base}: Title property"), MAX_LABEL_CHARS),
-                        SettingType::Select,
-                    )
-                    .with_options(options)
-                    .with_default(first)
-                    .with_description(truncate_chars(
-                        "Property used for the {title} placeholder and title column. Defaults to the first title-typed property.",
-                        MAX_DESCRIPTION_CHARS,
-                    )),
-                );
-            }
-        }
-
-        let columns_description = match meta {
-            Some(meta) => format!(
-                "Columns when row template is empty (empty = default template). Properties: {}",
-                available_properties(meta)
-            ),
-            None => "Columns when row template is empty (empty = default template). Available properties unavailable: metadata could not be loaded.".to_string(),
-        };
-        schema.push(
-            SettingField::new(
-                key(SUFFIX_COLUMNS),
-                truncate_chars(&format!("{label_base}: Columns"), MAX_LABEL_CHARS),
-                SettingType::List,
-            )
-            .with_default(json!([]))
-            .with_description(truncate_chars(
-                &columns_description,
-                COLUMNS_DESCRIPTION_CHARS,
-            )),
-        );
-        schema.push(
-            SettingField::new(
-                key(SUFFIX_TEMPLATE),
-                truncate_chars(&format!("{label_base}: Row template"), MAX_LABEL_CHARS),
-                SettingType::String,
-            )
-            .with_default(DEFAULT_TEMPLATE)
-            .with_placeholder(DEFAULT_TEMPLATE)
-            .with_description(truncate_chars(
-                "Row template. {title} uses the configured title property, {Property Name} uses an exact property name, and {status}/{date} are standard slots. Unknown/empty placeholders are omitted; whitespace is collapsed and rows are truncated to 120 chars with an ellipsis. If empty and columns are set, columns are shown; if both are empty the default template is used.",
-                MAX_DESCRIPTION_CHARS,
-            )),
-        );
-        schema.push(
-            SettingField::new(
-                key(SUFFIX_SORT),
-                truncate_chars(&format!("{label_base}: Sort"), MAX_LABEL_CHARS),
-                SettingType::String,
-            )
-            .with_default("")
-            .with_placeholder("Due date desc")
-            .with_description(truncate_chars(
-                "Sort as 'Property asc' or 'Property desc' (property name may contain spaces; the last word is the direction). Property must exist in the database. Empty = no sort.",
-                MAX_DESCRIPTION_CHARS,
-            )),
-        );
-        schema.push(
-            SettingField::new(
-                key(SUFFIX_FILTER),
-                truncate_chars(&format!("{label_base}: Filter"), MAX_LABEL_CHARS),
-                SettingType::String,
-            )
-            .with_default("")
-            .with_placeholder("Status=Done")
-            .with_description(truncate_chars(
-                "Simple filter 'Property=value' (title/rich_text: contains; select/status/date: equals; multi_select: contains; number: equals; checkbox: true/false; people/relation: contains; unique_id: equals) or a raw Notion JSON filter object starting with '{' (max 8192 bytes). Empty = all rows.",
-                MAX_DESCRIPTION_CHARS,
-            )),
-        );
-        schema.push(
-            SettingField::new(
-                key(SUFFIX_LIMIT),
-                truncate_chars(&format!("{label_base}: Row limit"), MAX_LABEL_CHARS),
-                SettingType::Number,
-            )
-            .with_default(json!(DEFAULT_LIMIT))
-            .with_description(truncate_chars(
-                "Maximum rows shown in this section (integer clamped to 1-50).",
-                MAX_DESCRIPTION_CHARS,
-            )),
-        );
-        schema.push(
-            SettingField::new(
-                key(SUFFIX_REFRESH),
-                truncate_chars(&format!("{label_base}: Refresh (seconds)"), MAX_LABEL_CHARS),
-                SettingType::Number,
-            )
-            .with_default(json!(DEFAULT_REFRESH_SECONDS))
-            .with_description(truncate_chars(
-                "Per-base query refresh interval in seconds (integer clamped to 10-300; default 60).",
-                MAX_DESCRIPTION_CHARS,
-            )),
-        );
-        schema.push(
-            SettingField::new(
-                key(SUFFIX_SECTION),
-                truncate_chars(&format!("{label_base}: Section title"), MAX_LABEL_CHARS),
-                SettingType::String,
-            )
-            .with_default(display_title)
-            .with_placeholder(truncate_chars(&label_base, MAX_OPTION_CHARS))
-            .with_description(truncate_chars(
-                "Title rendered as the OSD section header (max 64 chars; truncated). Empty = database title.",
-                MAX_DESCRIPTION_CHARS,
-            )),
-        );
-    }
-
-    if schema.len() > MAX_SETTINGS_FIELDS {
-        schema.truncate(MAX_SETTINGS_FIELDS);
-    }
-    schema.retain(|field| field.validate().is_ok());
-    schema
-}
-
-/// The dynamic (and bootstrap-equivalent) secret token field.
-pub fn token_field() -> SettingField {
-    SettingField::new(TOKEN_SECRET_KEY, "Notion Integration Token", SettingType::Secret)
-        .required()
-        .with_placeholder("ntn_...")
-        .with_description(TOKEN_DESCRIPTION)
-}
-
-fn option_label(entry: &DiscoveredBase) -> String {
-    let title = collapse_whitespace(&entry.title);
-    if !title.is_empty() {
-        return title;
-    }
-    let short: String = entry.id.trim().chars().take(8).collect();
-    if short.is_empty() {
-        "Untitled data source".to_string()
-    } else {
-        format!("Untitled ({short})")
-    }
-}
-
-fn title_select_options(meta: &DataSourceMeta) -> Vec<SelectOption> {
-    let mut seen = BTreeSet::new();
-    let mut options = Vec::new();
-    for property in &meta.properties {
-        if property.kind != "title" {
-            continue;
-        }
-        let name = property.name.trim();
-        let len = name.chars().count();
-        if len == 0 || len > MAX_OPTION_CHARS || !seen.insert(name.to_string()) {
-            continue;
-        }
-        options.push(SelectOption::new(name, name));
-    }
-    options
-}
-
-fn available_properties(meta: &DataSourceMeta) -> String {
-    meta.properties
-        .iter()
-        .map(|property| {
-            let kind = if property.kind.is_empty() {
-                "unknown"
-            } else {
-                property.kind.as_str()
-            };
-            format!("{} ({kind})", property.name)
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn add_unique(out: &mut Vec<String>, name: &str) {
@@ -791,36 +604,6 @@ fn title_value(page: &Page, meta: &DataSourceMeta, config: &BaseConfig) -> Strin
     page.title()
 }
 
-/// Resolves a placeholder name to a property in `meta` for requested-properties purposes.
-fn resolve_placeholder_property(placeholder: &str, meta: &DataSourceMeta) -> Option<String> {
-    if placeholder.is_empty() || placeholder == "title" {
-        return None;
-    }
-    if meta.property(placeholder).is_some() {
-        return Some(placeholder.to_string());
-    }
-    standard_slot_property(placeholder, meta).map(|property| property.name.clone())
-}
-
-fn standard_slot_property<'a>(
-    placeholder: &str,
-    meta: &'a DataSourceMeta,
-) -> Option<&'a PropertyMeta> {
-    if placeholder.eq_ignore_ascii_case("status") {
-        if let Some(property) = meta.property_ignore_case("status") {
-            return Some(property);
-        }
-        return meta.first_property_of_kind("status");
-    }
-    if placeholder.eq_ignore_ascii_case("date") {
-        if let Some(property) = meta.property_ignore_case("date") {
-            return Some(property);
-        }
-        return meta.first_property_of_kind("date");
-    }
-    None
-}
-
 fn resolve_column_property(column: &str, meta: &DataSourceMeta) -> Option<String> {
     let column = column.trim();
     if column.is_empty() {
@@ -833,221 +616,191 @@ fn resolve_column_property(column: &str, meta: &DataSourceMeta) -> Option<String
         .map(|property| property.name.clone())
 }
 
-enum TemplateSegment<'a> {
-    Text(&'a str),
-    Placeholder(String),
-}
-
-/// Shared template scanner used by placeholder discovery and row rendering.
-fn template_segments(template: &str) -> Vec<TemplateSegment<'_>> {
-    let mut segments = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < template.len() {
-        let Some(relative_open) = template[cursor..].find('{') else {
-            segments.push(TemplateSegment::Text(&template[cursor..]));
-            break;
-        };
-        let open = cursor + relative_open;
-        if open > cursor {
-            segments.push(TemplateSegment::Text(&template[cursor..open]));
+/// Resolved enabled non-title column property names in display order. When `columns` was not
+/// configured explicitly, all non-title properties are included in property schema order.
+fn resolved_columns(meta: &DataSourceMeta, config: &BaseConfig) -> Vec<String> {
+    let title_name = resolve_title_property_name(meta, config);
+    let mut columns = Vec::new();
+    if config.columns_configured {
+        for column in &config.columns {
+            let Some(name) = resolve_column_property(column, meta) else {
+                continue;
+            };
+            if title_name
+                .as_deref()
+                .is_some_and(|title| title.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            add_unique(&mut columns, &name);
         }
-        let Some(relative_close) = template[open + 1..].find('}') else {
-            segments.push(TemplateSegment::Text(&template[open..]));
-            break;
-        };
-        let close = open + 1 + relative_close;
-        segments.push(TemplateSegment::Placeholder(
-            template[open + 1..close].trim().to_string(),
-        ));
-        cursor = close + 1;
+    } else {
+        for property in &meta.properties {
+            if property.kind == "title"
+                || title_name
+                    .as_deref()
+                    .is_some_and(|title| title.eq_ignore_ascii_case(&property.name))
+            {
+                continue;
+            }
+            add_unique(&mut columns, &property.name);
+        }
     }
-    segments
-}
-
-fn placeholders_in(template: &str) -> Vec<String> {
-    template_segments(template)
-        .into_iter()
-        .filter_map(|segment| match segment {
-            TemplateSegment::Placeholder(name) => Some(name),
-            TemplateSegment::Text(_) => None,
-        })
-        .collect()
+    columns
 }
 
 /// Ordered property names to request with repeated `filter_properties` query parameters
-/// (2026-12-01 returns only title without it).
+/// (2026-12-01 returns only title without it): title, enabled columns, sort and filter
+/// properties.
 pub fn requested_properties(config: &BaseConfig, meta: &DataSourceMeta) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(title_name) = resolve_title_property_name(meta, config) {
         add_unique(&mut out, &title_name);
     }
-
-    let template = config.template.trim();
-    if !template.is_empty() {
-        for placeholder in placeholders_in(template) {
-            if let Some(name) = resolve_placeholder_property(&placeholder, meta) {
-                add_unique(&mut out, &name);
-            }
+    for column in resolved_columns(meta, config) {
+        add_unique(&mut out, &column);
+    }
+    for sort in &config.sorts {
+        if meta.property(&sort.property).is_some() {
+            add_unique(&mut out, &sort.property);
         }
-    } else if !config.columns.is_empty() {
-        for column in &config.columns {
-            if let Some(name) = resolve_column_property(column, meta) {
-                add_unique(&mut out, &name);
-            }
-        }
-    } else {
-        for placeholder in placeholders_in(DEFAULT_TEMPLATE) {
-            if let Some(name) = resolve_placeholder_property(&placeholder, meta) {
-                add_unique(&mut out, &name);
-            }
+    }
+    for filter in &config.filters {
+        if meta.property(&filter.property).is_some() {
+            add_unique(&mut out, &filter.property);
         }
     }
     out
 }
 
-/// Parses `Property asc|desc` (last whitespace-separated word is the direction; property names
-/// may contain spaces and are matched case-sensitively against metadata).
-pub fn parse_sort(input: &str, meta: &DataSourceMeta) -> Result<Option<SortSpec>, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let mut parts = trimmed.rsplitn(2, char::is_whitespace);
-    let direction_word = parts.next().unwrap_or("");
-    let Some(property_part) = parts.next() else {
-        return Err("Sort must be 'Property asc' or 'Property desc'.".to_string());
-    };
-    let property = property_part.trim();
-    if property.is_empty() {
-        return Err("Sort must be 'Property asc' or 'Property desc'.".to_string());
-    }
-    let direction = match direction_word.to_ascii_lowercase().as_str() {
-        "asc" | "ascending" => SortDirection::Ascending,
-        "desc" | "descending" => SortDirection::Descending,
-        other => {
-            return Err(format!(
-                "Sort direction '{other}' must be 'asc' or 'desc'."
-            ))
-        }
-    };
-    if meta.property(property).is_none() {
-        return Err(format!(
-            "Sort property '{property}' was not found in the data source schema."
-        ));
-    }
-    Ok(Some(SortSpec {
-        property: property.to_string(),
-        direction,
-    }))
+fn string_filter_value<'a>(filter: &'a FilterSpec, value: &'a Value) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Filter value for property '{}' must be a non-empty string.",
+                filter.property
+            )
+        })
 }
 
-/// Parses the filter setting: raw JSON object starting with `{` (max 8192 bytes), or simple
-/// `Property=value` equality mapped according to the property type.
-pub fn parse_filter(input: &str, meta: &DataSourceMeta) -> Result<Option<Value>, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.starts_with('{') {
-        if trimmed.len() > MAX_FILTER_JSON_BYTES {
-            return Err(format!(
-                "Filter JSON is too large (max {MAX_FILTER_JSON_BYTES} bytes)."
-            ));
-        }
-        let value: Value = serde_json::from_str(trimmed)
-            .map_err(|error| format!("Invalid filter JSON: {error}"))?;
-        if !value.is_object() {
-            return Err("Filter JSON must be a JSON object.".to_string());
-        }
-        return Ok(Some(value));
-    }
-
-    let Some((property_part, raw_value)) = trimmed.split_once('=') else {
-        return Err("Filter must be 'Property=value' or a raw JSON filter object starting with '{'.".to_string());
-    };
-    let property = property_part.trim();
-    let value = raw_value.trim();
+/// Maps one `{ property, value }` filter to the Notion 2026-12-01 filter JSON for the
+/// property's schema type.
+pub fn map_filter(filter: &FilterSpec, meta: &DataSourceMeta) -> Result<Value, String> {
+    let property = filter.property.trim();
     if property.is_empty() {
         return Err("Filter property is empty.".to_string());
-    }
-    if value.is_empty() {
-        return Err("Filter value is empty.".to_string());
     }
     let Some(meta_property) = meta.property(property) else {
         return Err(format!(
             "Filter property '{property}' was not found in the data source schema."
         ));
     };
-
-    let filter = match meta_property.kind.as_str() {
-        "title" => json!({ "property": property, "title": { "contains": value } }),
-        "rich_text" => json!({ "property": property, "rich_text": { "contains": value } }),
-        "select" => json!({ "property": property, "select": { "equals": value } }),
-        "status" => json!({ "property": property, "status": { "equals": value } }),
-        "date" => json!({ "property": property, "date": { "equals": value } }),
-        "multi_select" => json!({ "property": property, "multi_select": { "contains": value } }),
-        "people" => json!({
-            "property": property,
-            "people": { "contains": value }
-        }),
-        "relation" => json!({
-            "property": property,
-            "relation": { "contains": value }
-        }),
+    let value = &filter.value;
+    let mapped = match meta_property.kind.as_str() {
+        "title" => json!({ "property": property, "title": { "contains": string_filter_value(filter, value)? } }),
+        "rich_text" => json!({ "property": property, "rich_text": { "contains": string_filter_value(filter, value)? } }),
+        "select" => json!({ "property": property, "select": { "equals": string_filter_value(filter, value)? } }),
+        "status" => json!({ "property": property, "status": { "equals": string_filter_value(filter, value)? } }),
+        "date" => json!({ "property": property, "date": { "equals": string_filter_value(filter, value)? } }),
+        "multi_select" => json!({ "property": property, "multi_select": { "contains": string_filter_value(filter, value)? } }),
+        "people" => json!({ "property": property, "people": { "contains": string_filter_value(filter, value)? } }),
+        "relation" => json!({ "property": property, "relation": { "contains": string_filter_value(filter, value)? } }),
         "number" => {
-            let number: f64 = value
-                .parse()
-                .ok()
-                .filter(|number: &f64| number.is_finite())
-                .ok_or_else(|| format!("Filter value '{value}' for number property '{property}' must be a number."))?;
+            let number = match value {
+                Value::Number(number) => number.as_f64(),
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| {
+                format!(
+                    "Filter value for number property '{property}' must be a number."
+                )
+            })?;
             json!({ "property": property, "number": { "equals": number } })
         }
-        "unique_id" => {
-            let number: f64 = value
-                .parse()
-                .ok()
-                .filter(|number: &f64| number.is_finite() && number.fract() == 0.0)
-                .ok_or_else(|| format!("Filter value '{value}' for unique_id property '{property}' must be an integer."))?;
-            let integer = number as i64;
-            json!({ "property": property, "unique_id": { "equals": integer } })
-        }
         "checkbox" => {
-            let checked = match value.to_ascii_lowercase().as_str() {
-                "true" | "yes" | "1" => true,
-                "false" | "no" | "0" => false,
-                _ => {
-                    return Err(format!(
-                        "Filter value '{value}' for checkbox property '{property}' must be true/false."
-                    ))
-                }
-            };
+            let checked = match value {
+                Value::Bool(flag) => Some(*flag),
+                Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "1" => Some(true),
+                    "false" | "no" | "0" => Some(false),
+                    _ => None,
+                },
+                Value::Number(number) => match number.as_i64() {
+                    Some(1) => Some(true),
+                    Some(0) => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            }
+            .ok_or_else(|| {
+                format!(
+                    "Filter value for checkbox property '{property}' must be true/false."
+                )
+            })?;
             json!({ "property": property, "checkbox": { "equals": checked } })
+        }
+        "unique_id" => {
+            let number = match value {
+                Value::Number(number) => number.as_f64(),
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+            .filter(|number| number.is_finite() && number.fract() == 0.0)
+            .ok_or_else(|| {
+                format!(
+                    "Filter value for unique_id property '{property}' must be an integer."
+                )
+            })?;
+            json!({ "property": property, "unique_id": { "equals": number as i64 } })
         }
         other => {
             let kind = if other.is_empty() { "unknown" } else { other };
             return Err(format!(
-                "Simple filter on property '{property}' (type '{kind}') is not supported; use a raw JSON filter object instead."
+                "Filter on property '{property}' (type '{kind}') is not supported; remove it in Plugins -> Notion -> Open settings."
             ));
         }
     };
-    Ok(Some(filter))
+    Ok(mapped)
 }
 
-/// Builds the Notion query body (`page_size`, optional `sorts`, optional `filter`) and the
-/// `filter_properties` list needed for rendering.
+/// Builds the Notion query body (`page_size`, `sorts` array, `filter` with `and` for multiple
+/// filters) and the `filter_properties` list needed for rendering/sorting/filtering.
 pub fn build_query_plan(
     config: &BaseConfig,
     meta: &DataSourceMeta,
 ) -> Result<QueryPlan, String> {
-    let sort = parse_sort(&config.sort, meta)?;
-    let filter = parse_filter(&config.filter, meta)?;
+    let mut sorts = Vec::new();
+    for sort in &config.sorts {
+        if meta.property(&sort.property).is_none() {
+            return Err(format!(
+                "Sort property '{}' was not found in the data source schema.",
+                sort.property
+            ));
+        }
+        sorts.push(json!({
+            "property": sort.property,
+            "direction": sort.direction.as_notion(),
+        }));
+    }
+    let mut filters = Vec::new();
+    for filter in &config.filters {
+        filters.push(map_filter(filter, meta)?);
+    }
+    let filter = match filters.len() {
+        0 => None,
+        1 => filters.into_iter().next(),
+        _ => Some(json!({ "and": filters })),
+    };
+
     let mut body = serde_json::Map::new();
     body.insert("page_size".to_string(), json!(config.limit));
-    if let Some(sort) = sort {
-        body.insert(
-            "sorts".to_string(),
-            json!([{ "property": sort.property, "direction": sort.direction.as_notion() }]),
-        );
+    if !sorts.is_empty() {
+        body.insert("sorts".to_string(), Value::Array(sorts));
     }
     if let Some(filter) = filter {
         body.insert("filter".to_string(), filter);
@@ -1059,95 +812,28 @@ pub fn build_query_plan(
     })
 }
 
-fn placeholder_value(
-    name: &str,
-    page: &Page,
-    meta: &DataSourceMeta,
-    config: &BaseConfig,
-) -> String {
-    if name.is_empty() {
-        return String::new();
-    }
-    if name == "title" {
-        return title_value(page, meta, config);
-    }
-    if page.properties.contains_key(name) {
-        return page.property(name);
-    }
-    if let Some(property) = standard_slot_property(name, meta) {
-        if page.properties.contains_key(&property.name) {
-            return page.property(&property.name);
-        }
-    }
-    String::new()
-}
-
-fn render_template(
-    template: &str,
-    page: &Page,
-    meta: &DataSourceMeta,
-    config: &BaseConfig,
-) -> String {
-    let mut out = String::new();
-    for segment in template_segments(template) {
-        match segment {
-            TemplateSegment::Text(text) => out.push_str(text),
-            TemplateSegment::Placeholder(name) => {
-                out.push_str(&placeholder_value(&name, page, meta, config));
-            }
-        }
-    }
-    out
-}
-
-fn render_columns(page: &Page, meta: &DataSourceMeta, config: &BaseConfig) -> String {
-    let mut parts = vec![title_value(page, meta, config)];
-    let title_name = resolve_title_property_name(meta, config);
-    for column in &config.columns {
-        let column = column.trim();
-        if column.is_empty() {
-            continue;
-        }
-        if column == "title" {
-            continue;
-        }
-        if let Some(name) = resolve_column_property(column, meta) {
-            if title_name
-                .as_deref()
-                .is_some_and(|title| title.eq_ignore_ascii_case(&name))
-            {
-                continue;
-            }
-            if page.properties.contains_key(&name) {
-                parts.push(page.property(&name));
-            }
-        }
-    }
-    parts.join("  ")
-}
-
-/// Renders one page row (single line, collapsed whitespace, truncated to 120 chars with `…`).
+/// Renders one page row: the title value followed by enabled columns in saved/schema order,
+/// separated by two spaces; values are whitespace-collapsed, empty values skipped, and the row
+/// is truncated to 120 chars with `…` (fallback `—` when completely empty).
 pub fn render_row(page: &Page, meta: &DataSourceMeta, config: &BaseConfig) -> String {
-    let template = config.template.trim();
-    let raw = if !template.is_empty() {
-        render_template(template, page, meta, config)
-    } else if !config.columns.is_empty() {
-        render_columns(page, meta, config)
-    } else {
-        render_template(DEFAULT_TEMPLATE, page, meta, config)
-    };
-    let collapsed = collapse_whitespace(&raw);
-    let truncated = truncate_with_ellipsis(&collapsed, ROW_MAX_CHARS);
-    if !truncated.is_empty() {
-        return truncated;
-    }
+    let mut parts = Vec::new();
     let title = collapse_whitespace(&title_value(page, meta, config));
-    let title_row = truncate_with_ellipsis(&title, ROW_MAX_CHARS);
-    if !title_row.is_empty() {
-        title_row
-    } else {
-        "—".to_string()
+    if !title.is_empty() {
+        parts.push(title);
     }
+    for name in resolved_columns(meta, config) {
+        if page.properties.contains_key(&name) {
+            let value = collapse_whitespace(&page.property(&name));
+            if !value.is_empty() {
+                parts.push(value);
+            }
+        }
+    }
+    let raw = parts.join("  ");
+    if raw.is_empty() {
+        return "—".to_string();
+    }
+    truncate_with_ellipsis(&raw, ROW_MAX_CHARS)
 }
 
 fn row_summary(count: usize) -> String {
@@ -1179,26 +865,24 @@ pub fn rendered_rows(
 /// stale markers never survive a config change.
 pub fn marker_config_fingerprint(config: &BaseConfig) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    fn update(hash: &mut u64, bytes: &[u8]) {
-        for byte in bytes {
-            *hash ^= u64::from(*byte);
-            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        *hash ^= 0xff;
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    update(&mut hash, config.id.as_bytes());
-    update(&mut hash, config.key_prefix.as_bytes());
-    update(&mut hash, config.title_property.as_bytes());
+    hash_update(&mut hash, config.id.as_bytes());
+    hash_update(&mut hash, config.title.as_bytes());
+    hash_update(&mut hash, config.title_property.as_bytes());
+    hash_update(&mut hash, &[u8::from(config.columns_configured)]);
     for column in &config.columns {
-        update(&mut hash, column.as_bytes());
+        hash_update(&mut hash, column.as_bytes());
     }
-    update(&mut hash, config.template.as_bytes());
-    update(&mut hash, config.sort.as_bytes());
-    update(&mut hash, config.filter.as_bytes());
-    update(&mut hash, &config.limit.to_le_bytes());
-    update(&mut hash, &config.refresh_seconds.to_le_bytes());
-    update(&mut hash, config.section_title_setting.as_bytes());
+    for sort in &config.sorts {
+        hash_update(&mut hash, sort.property.as_bytes());
+        hash_update(&mut hash, sort.direction.as_notion().as_bytes());
+    }
+    for filter in &config.filters {
+        hash_update(&mut hash, filter.property.as_bytes());
+        hash_update(&mut hash, filter.value.to_string().as_bytes());
+    }
+    hash_update(&mut hash, &config.limit.to_le_bytes());
+    hash_update(&mut hash, &config.refresh_seconds.to_le_bytes());
+    hash_update(&mut hash, config.section_title_setting.as_bytes());
     hash
 }
 
@@ -1436,6 +1120,7 @@ pub fn success_section_with_markers(
     Section::new(title)
         .with_id(section_id_for_base(&config.id))
         .with_max_rows(max_rows)
+        .with_collapsed(true)
         .with_summary_item(Summary::with_tone(summary, Tone::Neutral))
         .with_items(items)
 }
@@ -1456,6 +1141,7 @@ pub fn cached_notice_section_with_markers(
     Section::new(title)
         .with_id(section_id_for_base(&config.id))
         .with_max_rows(max_rows)
+        .with_collapsed(true)
         .with_summary_item(Summary::with_tone(summary, Tone::Crit))
         .with_items(items)
 }
@@ -1510,6 +1196,7 @@ pub fn pending_section(
     Section::new(title)
         .with_id(section_id_for_base(&config.id))
         .with_max_rows(config.limit as u32)
+        .with_collapsed(true)
         .with_summary_item(Summary::with_tone(
             "Queued — request budget reached; refreshing shortly",
             Tone::Neutral,
@@ -1528,6 +1215,7 @@ pub fn error_section(
     Section::from_error(title, message)
         .with_id(section_id_for_base(&config.id))
         .with_max_rows(config.limit as u32)
+        .with_collapsed(true)
 }
 
 /// Whether a base is due for a query/metadata attempt: never attempted, query-affecting config
@@ -1665,120 +1353,27 @@ fn remove_one_item(output: &mut PluginOutput) -> bool {
     false
 }
 
-fn trim_schema_descriptions(output: &mut PluginOutput, max_chars: usize) {
-    if let Some(schema) = output.settings_schema.as_mut() {
-        for field in schema.iter_mut() {
-            if field.description.is_none() {
-                continue;
-            }
-            if max_chars == 0 {
-                field.description = None;
-            } else if let Some(description) = field.description.as_deref() {
-                if description.chars().count() > max_chars {
-                    field.description = Some(truncate_chars(description, max_chars));
-                }
-            }
-        }
-    }
-}
-
-/// Drops one option from a schema select/multiselect field (preferring selected base IDs for
-/// `selected_bases`), removing the field if its options become empty. Returns true on change.
-fn drop_one_schema_option(output: &mut PluginOutput, preferred_option_values: &[String]) -> bool {
-    let Some(schema) = output.settings_schema.as_mut() else {
-        return false;
-    };
-    let mut order: Vec<usize> = schema
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.key == SELECTED_BASES_KEY)
-        .map(|(index, _)| index)
-        .collect();
-    order.extend(
-        schema
-            .iter()
-            .enumerate()
-            .filter(|(_, field)| field.key != SELECTED_BASES_KEY)
-            .map(|(index, _)| index),
-    );
-    for index in order {
-        let mut removed = false;
-        let mut remove_field = false;
-        if let Some(field) = schema.get_mut(index) {
-            if let Some(options) = field.options.as_mut() {
-                if !options.is_empty() {
-                    let position = options
-                        .iter()
-                        .rposition(|option| {
-                            !preferred_option_values
-                                .iter()
-                                .any(|preferred| preferred == option.value.as_str())
-                        })
-                        .or_else(|| options.len().checked_sub(1));
-                    if let Some(position) = position {
-                        options.remove(position);
-                        removed = true;
-                        remove_field = options.is_empty();
-                    }
-                }
-            }
-        }
-        if removed {
-            if remove_field {
-                schema.remove(index);
-            }
-            return true;
-        }
-    }
-    false
-}
-
 fn budget_fallback_output(next_refresh_seconds: Option<u64>) -> PluginOutput {
     PluginOutput::new(View::from_error(
-        "Notion output exceeded the safe size budget; reduce selected databases, row limits, or available properties.",
+        "Notion output exceeded the safe size budget; reduce selected databases or row limits.",
     ))
     .with_next_refresh_seconds(next_refresh_seconds.unwrap_or(DEFAULT_REFRESH_SECONDS))
-    .with_settings_schema(vec![token_field()])
 }
 
 /// Deterministically trims an output so its serialized JSON stays within
-/// [`OUTPUT_BUDGET_BYTES`] (60 KiB, leaving headroom below the 64 KiB host cap):
-/// 1. schema descriptions are shortened (200 -> 120 -> 60 -> 24 -> removed) to fit the non-row
-///    overhead;
-/// 2. discovery options are dropped from the end (keeping currently selected base options
-///    first) if the schema/overhead alone is still too large;
-/// 3. rows are removed from the last sections first (preserving earlier bases and earlier rows);
-/// 4. a last-resort error view with only the token field is returned if even the schema
-///    overhead cannot fit.
-pub fn fit_output_budget(
-    mut output: PluginOutput,
-    preferred_option_values: &[String],
-) -> PluginOutput {
+/// [`OUTPUT_BUDGET_BYTES`] (60 KiB, leaving headroom below the 64 KiB host cap): rows are
+/// removed from the last sections first (preserving earlier bases and earlier rows, keeping
+/// section structure and marker counts accurate); if even the section headers cannot fit, a
+/// short error view is returned.
+pub fn fit_output_budget(mut output: PluginOutput) -> PluginOutput {
     let budget = OUTPUT_BUDGET_BYTES;
     debug_assert!(OUTPUT_BUDGET_BYTES <= HOST_OUTPUT_LIMIT_BYTES);
     if serialized_output_len(&output) <= budget {
         return output;
     }
-
-    // Fit the non-row overhead (schema + section headers/summaries) first so cached rows are
-    // only dropped when they genuinely exceed the remaining budget. Reserve a small window for
-    // at least one row before settling the overhead.
-    const ROW_RESERVE_BYTES: usize = 2048;
-    let overhead_budget = budget.saturating_sub(ROW_RESERVE_BYTES);
-    let mut description_caps = [200usize, 120, 60, 24, 0].into_iter();
-    while serialized_overhead_len(&output) > overhead_budget {
-        let Some(cap) = description_caps.next() else {
-            if drop_one_schema_option(&mut output, preferred_option_values) {
-                continue;
-            }
-            if serialized_overhead_len(&output) <= budget {
-                break;
-            }
-            return budget_fallback_output(output.next_refresh_seconds);
-        };
-        trim_schema_descriptions(&mut output, cap);
+    if serialized_overhead_len(&output) > budget {
+        return budget_fallback_output(output.next_refresh_seconds);
     }
-
     while serialized_output_len(&output) > budget {
         if !remove_one_item(&mut output) {
             return budget_fallback_output(output.next_refresh_seconds);
@@ -1790,7 +1385,7 @@ pub fn fit_output_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devosd::{PluginOutput, View};
+    use devosd::PluginOutput;
     use serde_json::json;
 
     fn context(settings: Value) -> Context {
@@ -1835,41 +1430,23 @@ mod tests {
         meta_with(props)
     }
 
-    fn entry(id: &str, title: &str) -> DiscoveredBase {
-        DiscoveredBase {
-            id: id.to_string(),
-            title: title.to_string(),
-            url: String::new(),
-            object: "data_source".to_string(),
-            meta: None,
-        }
-    }
-
     fn config(id: &str) -> BaseConfig {
         BaseConfig {
             id: id.to_string(),
-            key_prefix: sanitize_key_part(id),
+            title: String::new(),
             title_property: String::new(),
-            columns: Vec::new(),
-            template: DEFAULT_TEMPLATE.to_string(),
-            sort: String::new(),
-            filter: String::new(),
+            columns: vec!["Status".to_string(), "Date".to_string()],
+            columns_configured: true,
+            sorts: Vec::new(),
+            filters: Vec::new(),
             limit: DEFAULT_LIMIT,
             refresh_seconds: DEFAULT_REFRESH_SECONDS,
             section_title_setting: String::new(),
         }
     }
 
-    fn is_valid_key(key: &str) -> bool {
-        let mut chars = key.chars();
-        let Some(first) = chars.next() else {
-            return false;
-        };
-        key.len() <= 64
-            && (first.is_ascii_lowercase() || first.is_ascii_digit())
-            && chars.all(|ch| {
-                ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-'
-            })
+    fn parse_cfg(notion_config: Value) -> Result<PluginConfig, String> {
+        parse_plugin_config(&context(json!({ "notion_config": notion_config })))
     }
 
     fn page_from_value(value: Value) -> Page {
@@ -1891,603 +1468,372 @@ mod tests {
     }
 
     #[test]
-    fn select_bases_dedupes_caps_and_assigns_unique_valid_key_prefixes() {
-        let raw: Vec<String> = [
-            " ds-1 ", "ds-1", "", "abc", "ABC", "ds-2", "ds-3", "ds-4", "ds-5", "ds-6", "ds-7",
-        ]
-        .iter()
-        .map(|value| value.to_string())
-        .collect();
-        let (selected, ignored) = select_bases(&raw, MAX_SELECTED_BASES);
-        assert_eq!(selected.len(), MAX_SELECTED_BASES);
-        assert_eq!(ignored, 2);
-        assert_eq!(selected[0].id, "ds-1");
-        assert_ne!(selected[1].key_prefix, selected[2].key_prefix);
-        let mut seen = BTreeSet::new();
-        for base in &selected {
-            assert!(seen.insert(base.key_prefix.clone()));
-            for suffix in [
-                "title", "columns", "template", "sort", "filter", "limit", "refresh", "section",
-            ] {
-                let key = base_field_key(&base.key_prefix, suffix);
-                assert!(is_valid_key(&key), "invalid key {key}");
-                assert!(key.len() <= 64, "key too long: {key}");
-            }
-            let section_id = section_id_for_base(&base.id);
-            assert!(section_id.len() <= 64);
-            assert!(section_id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')));
-        }
-        let long = "X".repeat(100);
-        let (selected, _) = select_bases(&[long], MAX_SELECTED_BASES);
-        let key = base_field_key(&selected[0].key_prefix, "template");
-        assert!(is_valid_key(&key));
-        assert!(key.len() <= 64);
-    }
-
-    #[test]
-    fn key_prefix_collision_suffix_is_stable_across_selection_order() {
-        let first = select_bases(
-            &["abc".to_string(), "ABC".to_string(), "ds-1".to_string()],
-            MAX_SELECTED_BASES,
-        )
-        .0;
-        let second = select_bases(
-            &["ds-1".to_string(), "ABC".to_string(), "abc".to_string()],
-            MAX_SELECTED_BASES,
-        )
-        .0;
-        assert_eq!(first.len(), second.len());
-        for id in ["abc", "ABC", "ds-1"] {
-            let prefix_first = first
-                .iter()
-                .find(|base| base.id == id)
-                .map(|base| base.key_prefix.as_str())
-                .unwrap();
-            let prefix_second = second
-                .iter()
-                .find(|base| base.id == id)
-                .map(|base| base.key_prefix.as_str())
-                .unwrap();
-            assert_eq!(prefix_first, prefix_second, "prefix for {id} changed with order");
-            assert!(prefix_first.starts_with("abc-") || id == "ds-1");
-        }
+    fn parses_config_object_and_json_string_with_defaults_clamps_and_caps() {
+        let value = json!({
+            "version": 1,
+            "bases": [
+                {
+                    "id": " ds-1 ",
+                    "title": "Tasks",
+                    "title_property": "Name",
+                    "columns": ["Status", "Status", "", "Date"],
+                    "sorts": [
+                        { "property": "Status", "direction": "asc" },
+                        { "property": "Date", "direction": "DESC" },
+                        { "property": "Status", "direction": "desc" },
+                        { "property": "Priority", "direction": "ascending" },
+                        { "property": "Notes", "direction": "descending" },
+                        { "property": "Extra", "direction": "descending" }
+                    ],
+                    "filters": [
+                        { "property": "Status", "value": " Done " },
+                        { "property": "Done", "value": true },
+                        { "property": "Points", "value": 3.5 },
+                        { "property": "Empty", "value": "  " },
+                        { "property": "NullValue", "value": null }
+                    ],
+                    "section_title": "  My Tasks  ",
+                    "limit": 100,
+                    "refresh_seconds": 5
+                },
+                { "id": "ds-2" },
+                { "id": "ds-1" },
+                { "id": "" },
+                { "not": "a base" }
+            ]
+        });
+        let parsed = parse_cfg(value).unwrap();
+        assert_eq!(parsed.bases.len(), 2);
+        assert_eq!(parsed.ignored_bases, 0);
+        let first = &parsed.bases[0];
+        assert_eq!(first.id, "ds-1");
+        assert_eq!(first.title, "Tasks");
+        assert_eq!(first.title_property, "Name");
+        assert!(first.columns_configured);
+        assert_eq!(first.columns, vec!["Status", "Date"]);
+        assert_eq!(first.sorts.len(), 4, "sorts capped at 4 and deduped by property");
         assert_eq!(
-            first.iter().find(|base| base.id == "ds-1").unwrap().key_prefix,
-            "ds-1"
-        );
-        assert_ne!(
-            first.iter().find(|base| base.id == "abc").unwrap().key_prefix,
-            first.iter().find(|base| base.id == "ABC").unwrap().key_prefix
-        );
-    }
-
-    #[test]
-    fn settings_schema_has_token_selection_and_ordered_per_base_fields() {
-        let entries = vec![entry("ds-2", "Beta"), entry("ds-1", "Tasks")];
-        let (selected, _) = select_bases(&["ds-1".to_string()], MAX_SELECTED_BASES);
-        let mut metadata = HashMap::new();
-        metadata.insert("ds-1".to_string(), meta());
-        let schema = build_settings_schema(&entries, &selected, &metadata);
-        assert_eq!(schema.len(), 2 + 8);
-        for field in &schema {
-            field.validate().expect("field validates");
-            assert!(is_valid_key(&field.key), "invalid key {}", field.key);
-        }
-
-        let token = &schema[0];
-        assert_eq!(token.key, TOKEN_SECRET_KEY);
-        assert_eq!(token.ty, SettingType::Secret);
-        assert!(token.required);
-        assert!(token.default.is_none());
-        assert_eq!(token.placeholder.as_deref(), Some("ntn_..."));
-        assert!(token.description.as_ref().unwrap().len() <= 500);
-
-        let selection = &schema[1];
-        assert_eq!(selection.key, SELECTED_BASES_KEY);
-        assert_eq!(selection.ty, SettingType::Multiselect);
-        assert_eq!(selection.default, Some(json!([])));
-        let options = selection.options.as_ref().unwrap();
-        assert_eq!(options.len(), 2);
-        assert_eq!(options[0].value, "ds-2");
-        assert_eq!(options[0].label, "Beta");
-        assert_eq!(options[1].value, "ds-1");
-        assert_eq!(options[1].label, "Tasks");
-        assert!(selection.description.as_ref().unwrap().len() <= 500);
-
-        let prefix = &selected[0].key_prefix;
-        let keys: Vec<String> = schema[2..].iter().map(|field| field.key.clone()).collect();
-        assert_eq!(
-            keys,
+            first.sorts.iter().map(|s| (s.property.as_str(), s.direction)).collect::<Vec<_>>(),
             vec![
-                base_field_key(prefix, "title"),
-                base_field_key(prefix, "columns"),
-                base_field_key(prefix, "template"),
-                base_field_key(prefix, "sort"),
-                base_field_key(prefix, "filter"),
-                base_field_key(prefix, "limit"),
-                base_field_key(prefix, "refresh"),
-                base_field_key(prefix, "section"),
+                ("Status", SortDirection::Ascending),
+                ("Date", SortDirection::Descending),
+                ("Priority", SortDirection::Ascending),
+                ("Notes", SortDirection::Descending),
             ]
         );
-        let title = &schema[2];
-        assert_eq!(title.ty, SettingType::Select);
-        let title_options = title.options.as_ref().unwrap();
-        assert_eq!(title_options.len(), 1);
-        assert_eq!(title_options[0].value, "Name");
-        assert_eq!(title.default, Some(json!("Name")));
+        assert_eq!(first.filters.len(), 3);
+        assert_eq!(first.filters[0].value, json!("Done"));
+        assert_eq!(first.filters[1].value, json!(true));
+        assert_eq!(first.filters[2].value, json!(3.5));
+        assert_eq!(first.section_title_setting, "My Tasks");
+        assert_eq!(first.limit, MAX_LIMIT);
+        assert_eq!(first.refresh_seconds, MIN_REFRESH_SECONDS);
+        let second = &parsed.bases[1];
+        assert!(!second.columns_configured);
+        assert!(second.columns.is_empty());
+        assert_eq!(second.limit, DEFAULT_LIMIT);
+        assert_eq!(second.refresh_seconds, DEFAULT_REFRESH_SECONDS);
 
-        let columns = &schema[3];
-        assert_eq!(columns.ty, SettingType::List);
-        assert_eq!(columns.default, Some(json!([])));
-        let columns_desc = columns.description.as_ref().unwrap();
-        assert!(columns_desc.chars().count() <= COLUMNS_DESCRIPTION_CHARS);
-        assert!(columns_desc.contains("Name (title)"));
-        assert!(columns_desc.contains("Date (date)"));
-
-        let template = &schema[4];
-        assert_eq!(template.ty, SettingType::String);
-        assert_eq!(template.default, Some(json!(DEFAULT_TEMPLATE)));
-        assert_eq!(template.placeholder.as_deref(), Some(DEFAULT_TEMPLATE));
-
-        assert_eq!(schema[5].default, Some(json!("")));
-        assert_eq!(schema[6].default, Some(json!("")));
-        assert_eq!(schema[7].ty, SettingType::Number);
-        assert_eq!(schema[7].default, Some(json!(5)));
-        assert_eq!(schema[8].ty, SettingType::Number);
-        assert_eq!(schema[8].default, Some(json!(60)));
-        assert_eq!(schema[9].ty, SettingType::String);
-        assert_eq!(schema[9].default, Some(json!("Tasks")));
-
-        let output = PluginOutput::new(View::new()).with_settings_schema(schema);
-        let value: Value = serde_json::from_str(&output.to_json(12)).unwrap();
-        assert!(value["view"].get("error").is_none());
-        assert_eq!(value["settingsSchema"].as_array().unwrap().len(), 10);
-    }
-
-    #[test]
-    fn settings_schema_fallbacks_never_emit_empty_select_options() {
-        // Empty discovery: no selected_bases field, token only.
-        let schema = build_settings_schema(&[], &[], &HashMap::new());
-        assert_eq!(schema.len(), 1);
-        assert_eq!(schema[0].key, TOKEN_SECRET_KEY);
-        schema[0].validate().unwrap();
-
-        // Discovery entries exist but per-base metadata is missing: omit the title select.
-        let entries = vec![entry("ds-1", "Tasks")];
-        let (selected, _) = select_bases(&["ds-1".to_string()], MAX_SELECTED_BASES);
-        let schema = build_settings_schema(&entries, &selected, &HashMap::new());
-        assert_eq!(schema.len(), 2 + 7);
-        assert!(schema.iter().all(|field| field.validate().is_ok()));
-        assert!(schema
-            .iter()
-            .all(|field| !field.key.ends_with("_title")));
-        let columns = schema
-            .iter()
-            .find(|field| field.key.ends_with("_columns"))
-            .unwrap();
-        assert!(columns
-            .description
-            .as_ref()
-            .unwrap()
-            .contains("metadata could not be loaded"));
-        let output = PluginOutput::new(View::new()).with_settings_schema(schema);
-        let value: Value = serde_json::from_str(&output.to_json(12)).unwrap();
-        assert!(value["view"].get("error").is_none());
-
-        // Metadata without any title property also omits the select.
-        let metadata_no_title = meta_with(vec![prop("Status", "status")]);
-        let mut metadata = HashMap::new();
-        metadata.insert("ds-1".to_string(), metadata_no_title);
-        let schema = build_settings_schema(&entries, &selected, &metadata);
-        assert_eq!(schema.len(), 2 + 7);
-        assert!(schema.iter().all(|field| field.validate().is_ok()));
-        assert!(!schema.iter().any(|field| field.key.ends_with("_title")));
-
-        // Max 7 selected bases with full title metadata stays <= 64 fields and validates.
-        let many_entries: Vec<DiscoveredBase> = (0..7)
-            .map(|index| entry(&format!("ds-{index}"), &format!("Base {index}")))
-            .collect();
-        let ids: Vec<String> = (0..7).map(|index| format!("ds-{index}")).collect();
-        let (selected, _) = select_bases(&ids, MAX_SELECTED_BASES);
-        let mut metadata = HashMap::new();
-        for id in &ids {
-            metadata.insert(id.clone(), meta());
-        }
-        let schema = build_settings_schema(&many_entries, &selected, &metadata);
-        assert_eq!(schema.len(), 58);
-        assert!(schema.len() <= MAX_SETTINGS_FIELDS);
-        for field in &schema {
-            field.validate().unwrap();
-        }
-        let output = PluginOutput::new(View::new()).with_settings_schema(schema);
-        let value: Value = serde_json::from_str(&output.to_json(12)).unwrap();
-        assert!(value["view"].get("error").is_none());
-    }
-
-    #[test]
-    fn base_config_parses_defaults_and_clamps() {
-        let (selected, _) = select_bases(&["ds-1".to_string()], 1);
-        let base = &selected[0];
-        let defaults = parse_base_config(&context(json!({})), base);
-        assert_eq!(defaults.id, "ds-1");
-        assert_eq!(defaults.title_property, "");
-        assert!(defaults.columns.is_empty());
-        assert_eq!(defaults.template, DEFAULT_TEMPLATE);
-        assert_eq!(defaults.sort, "");
-        assert_eq!(defaults.filter, "");
-        assert_eq!(defaults.limit, 5);
-        assert_eq!(defaults.refresh_seconds, 60);
-        assert_eq!(defaults.section_title_setting, "");
-
-        let key = |suffix: &str| base_field_key(&base.key_prefix, suffix);
-        let settings = json!({
-            key("title"): " Name ",
-            key("columns"): [" Status ", "", "Date", "Status"],
-            key("template"): "  {title} {Status}  ",
-            key("sort"): " Date desc ",
-            key("filter"): " Status=Done ",
-            key("limit"): 999,
-            key("refresh"): 1,
-            key("section"): "  My   Tasks  "
-        });
-        let parsed = parse_base_config(&context(settings), base);
-        assert_eq!(parsed.title_property, "Name");
-        assert_eq!(parsed.columns, vec!["Status", "Date"]);
-        assert_eq!(parsed.template, "{title} {Status}");
-        assert_eq!(parsed.sort, "Date desc");
-        assert_eq!(parsed.filter, "Status=Done");
-        assert_eq!(parsed.limit, 50);
-        assert_eq!(parsed.refresh_seconds, 10);
-        assert_eq!(parsed.section_title_setting, "My   Tasks");
-
-        let low = parse_base_config(
-            &context(json!({
-                key("limit"): 0,
-                key("refresh"): 999,
-                key("template"): ""
-            })),
-            base,
-        );
-        assert_eq!(low.limit, 1);
-        assert_eq!(low.refresh_seconds, 300);
-        assert_eq!(low.template, "");
-    }
-
-    #[test]
-    fn config_fingerprint_tracks_query_settings_only() {
-        let base = config("ds-1");
-        let original = config_fingerprint(&base);
-
-        let mut section_only = base.clone();
-        section_only.section_title_setting = "Custom".to_string();
-        section_only.refresh_seconds = 300;
-        assert_eq!(config_fingerprint(&section_only), original);
-
-        let mut columns = base.clone();
-        columns.columns = vec!["Notes".to_string()];
-        assert_ne!(config_fingerprint(&columns), original);
-
-        let mut template = base.clone();
-        template.template = "{Name}".to_string();
-        assert_ne!(config_fingerprint(&template), original);
-
-        let mut limit = base.clone();
-        limit.limit = 10;
-        assert_ne!(config_fingerprint(&limit), original);
-
-        let mut sort = base.clone();
-        sort.sort = "Date desc".to_string();
-        assert_ne!(config_fingerprint(&sort), original);
-
-        let mut filter = base.clone();
-        filter.filter = "Status=Done".to_string();
-        assert_ne!(config_fingerprint(&filter), original);
-
-        let mut title = base.clone();
-        title.title_property = "Name".to_string();
-        assert_ne!(config_fingerprint(&title), original);
-    }
-
-    #[test]
-    fn sort_dsl_parses_and_validates_against_metadata() {
-        let meta = meta();
-        let empty = parse_sort("   ", &meta).unwrap();
-        assert!(empty.is_none());
-
-        let parsed = parse_sort("Due date desc", &meta_with(vec![prop("Due date", "date")]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(parsed.property, "Due date");
-        assert_eq!(parsed.direction, SortDirection::Descending);
-        assert_eq!(parsed.direction.as_notion(), "descending");
-
-        let parsed = parse_sort("Status ASC", &meta).unwrap().unwrap();
-        assert_eq!(parsed.property, "Status");
-        assert_eq!(parsed.direction, SortDirection::Ascending);
-        assert_eq!(parsed.direction.as_notion(), "ascending");
-
-        let parsed = parse_sort("Status   ascending", &meta).unwrap().unwrap();
-        assert_eq!(parsed.direction, SortDirection::Ascending);
-
-        assert!(parse_sort("Status", &meta).is_err());
-        assert!(parse_sort("Status sideways", &meta).is_err());
-        assert!(parse_sort("Unknown asc", &meta).is_err());
-        assert!(parse_sort("status desc", &meta).is_err(), "exact case required");
-        assert!(parse_sort(" desc", &meta).is_err());
-    }
-
-    #[test]
-    fn filter_dsl_maps_types_and_raw_json_filters() {
-        let meta = meta();
-
-        let filter = parse_filter("Name=foo", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Name", "title": { "contains": "foo" } })
-        );
-        let filter = parse_filter("Notes=foo bar", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Notes", "rich_text": { "contains": "foo bar" } })
-        );
-        let filter = parse_filter("Status=Done", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Status", "status": { "equals": "Done" } })
-        );
-        let filter = parse_filter("Priority=High", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Priority", "select": { "equals": "High" } })
-        );
-        let filter = parse_filter("Tags=urgent", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Tags", "multi_select": { "contains": "urgent" } })
-        );
-        let filter = parse_filter("Date=2026-12-31", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Date", "date": { "equals": "2026-12-31" } })
-        );
-        let filter = parse_filter("Points=3.5", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Points", "number": { "equals": 3.5 } })
-        );
-        assert!(parse_filter("Points=abc", &meta).is_err());
-        let filter = parse_filter("Done=true", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Done", "checkbox": { "equals": true } })
-        );
-        let filter = parse_filter("Done=no", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Done", "checkbox": { "equals": false } })
-        );
-        assert!(parse_filter("Done=maybe", &meta).is_err());
-        let filter = parse_filter("Assignee=me", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Assignee", "people": { "contains": "me" } })
-        );
-        let filter = parse_filter("Project=page-id", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "Project", "relation": { "contains": "page-id" } })
-        );
-        let filter = parse_filter("ID=42", &meta).unwrap().unwrap();
-        assert_eq!(
-            filter,
-            json!({ "property": "ID", "unique_id": { "equals": 42 } })
-        );
-        assert!(parse_filter("ID=4.5", &meta).is_err());
-
-        let unsupported = parse_filter("Formula=x", &meta).unwrap_err();
-        assert!(unsupported.contains("not supported"));
-        assert!(parse_filter("Missing=x", &meta).is_err());
-        assert!(parse_filter("NoEquals", &meta).is_err());
-        assert!(parse_filter("Status=", &meta).is_err());
-        assert!(parse_filter("=Done", &meta).is_err());
-        assert!(parse_filter("   ", &meta).unwrap().is_none());
-
-        let raw = parse_filter(
-            "  {\"and\":[{\"property\":\"Done\",\"checkbox\":{\"equals\":true}}]}  ",
-            &meta,
-        )
-        .unwrap()
+        // JSON string value is accepted too; limit below minimum clamps up, refresh above max
+        // clamps down; explicit empty columns means title only.
+        let string_config = serde_json::to_string(&json!({
+            "bases": [ { "id": "ds-9", "columns": [], "limit": 0, "refresh_seconds": 999 } ]
+        }))
         .unwrap();
-        assert_eq!(
-            raw,
-            json!({ "and": [ { "property": "Done", "checkbox": { "equals": true } } ] })
-        );
-        assert!(parse_filter("{not json", &meta).is_err());
-        assert!(parse_filter("[1,2]", &meta).is_err());
-        assert_eq!(
-            parse_filter("{\"property\":\"Status\"}", &meta).unwrap(),
-            Some(json!({ "property": "Status" }))
-        );
-        let huge = format!("{{\"x\":\"{}\"}}", "a".repeat(MAX_FILTER_JSON_BYTES));
-        let error = parse_filter(&huge, &meta).unwrap_err();
-        assert!(error.contains("too large"));
+        let parsed = parse_plugin_config(&context(json!({ "notion_config": string_config }))).unwrap();
+        assert_eq!(parsed.bases.len(), 1);
+        assert!(parsed.bases[0].columns_configured);
+        assert!(parsed.bases[0].columns.is_empty());
+        assert_eq!(parsed.bases[0].limit, MIN_LIMIT);
+        assert_eq!(parsed.bases[0].refresh_seconds, MAX_REFRESH_SECONDS);
+
+        // More than MAX_SELECTED_BASES are ignored and counted.
+        let many: Vec<Value> = (0..MAX_SELECTED_BASES + 2)
+            .map(|index| json!({ "id": format!("ds-{index}") }))
+            .collect();
+        let parsed = parse_cfg(json!({ "bases": many })).unwrap();
+        assert_eq!(parsed.bases.len(), MAX_SELECTED_BASES);
+        assert_eq!(parsed.ignored_bases, 2);
     }
 
     #[test]
-    fn requested_properties_cover_title_template_columns_and_slots() {
-        let meta = meta();
-        let mut cfg = config("ds-1");
-        assert_eq!(
-            requested_properties(&cfg, &meta),
-            vec!["Name", "Status", "Date"]
-        );
-
-        cfg.template = "{title} | {Priority} | {Unknown} | {Name}".to_string();
-        assert_eq!(requested_properties(&cfg, &meta), vec!["Name", "Priority"]);
-
-        cfg.template = String::new();
-        cfg.columns = vec![
-            "Notes".to_string(),
-            "Status".to_string(),
-            "Unknown".to_string(),
-            "notes".to_string(),
-        ];
-        assert_eq!(
-            requested_properties(&cfg, &meta),
-            vec!["Name", "Notes", "Status"]
-        );
-
-        cfg.columns.clear();
-        assert_eq!(
-            requested_properties(&cfg, &meta),
-            vec!["Name", "Status", "Date"]
-        );
-
-        // Standard {status} slot falls back to first status-typed property even when the
-        // property is named differently; exact lowercase property name wins.
-        let custom_meta = meta_with(vec![
-            prop("Task", "title"),
-            prop("State", "status"),
-            prop("Due", "date"),
-            prop("status", "rich_text"),
-        ]);
-        let mut custom_cfg = config("ds-1");
-        assert_eq!(
-            requested_properties(&custom_cfg, &custom_meta),
-            vec!["Task", "status", "Due"]
-        );
-        let meta_no_lower_status = meta_with(vec![
-            prop("Task", "title"),
-            prop("State", "status"),
-            prop("Due", "date"),
-        ]);
-        assert_eq!(
-            requested_properties(&custom_cfg, &meta_no_lower_status),
-            vec!["Task", "State", "Due"]
-        );
-        custom_cfg.template = "{title}".to_string();
-        assert_eq!(
-            requested_properties(&custom_cfg, &meta_no_lower_status),
-            vec!["Task"]
-        );
-    }
-
-    #[test]
-    fn renders_default_template_columns_placeholders_and_truncation() {
-        let meta = meta();
-        let page = base_page();
-        let mut cfg = config("ds-1");
-        assert_eq!(render_row(&page, &meta, &cfg), "Fix tray In Progress 2026-12-30");
-
-        cfg.template = "{title}  {Status}  {Notes}".to_string();
-        assert_eq!(
-            render_row(&page, &meta, &cfg),
-            "Fix tray In Progress line one line two"
-        );
-
-        // Unknown/case-mismatched property placeholders are omitted; whitespace is collapsed.
-        cfg.template = "  {Name}   {priority}  {Missing}  ".to_string();
-        assert_eq!(render_row(&page, &meta, &cfg), "Fix tray");
-
-        cfg.template = "A {priority} B".to_string();
-        assert_eq!(render_row(&page, &meta, &cfg), "A B");
-
-        // Empty template + columns: title first, listed columns in order, unknown skipped;
-        // title dedupe compares resolved names case-insensitively.
-        cfg.template = String::new();
-        cfg.columns = vec![
-            "Priority".to_string(),
-            "Notes".to_string(),
-            "name".to_string(),
-            "Missing".to_string(),
-        ];
-        assert_eq!(
-            render_row(&page, &meta, &cfg),
-            "Fix tray High line one line two"
-        );
-
-        // Unterminated placeholder is rendered literally (shared template scanner).
-        cfg.template = "x {unterminated".to_string();
-        assert_eq!(render_row(&page, &meta, &cfg), "x {unterminated");
-
-        // Both template and columns empty -> default template.
-        cfg.template.clear();
-        cfg.columns = Vec::new();
-        assert_eq!(render_row(&page, &meta, &cfg), "Fix tray In Progress 2026-12-30");
-
-        // Configured title property missing from metadata falls back to first title property.
-        cfg.title_property = "MissingTitle".to_string();
-        cfg.template = "{title}".to_string();
-        assert_eq!(render_row(&page, &meta, &cfg), "Fix tray");
-
-        // Long row truncates to 120 chars with an ellipsis at a char boundary.
-        let long_page = page_from_value(json!({
-            "object": "page",
-            "id": "p-long",
-            "properties": {
-                "Name": { "type": "title", "title": [ { "plain_text": "x".repeat(150) } ] }
-            }
+    fn old_v01_settings_keys_are_ignored_cleanly_and_invalid_config_errors() {
+        // Legacy v0.1.0 keys (selected_bases, base_*_*, _template) are ignored, no error/panic.
+        let ctx = context(json!({
+            "selected_bases": ["ds-1"],
+            "base_ds-1_template": "{title}  {Status}",
+            "base_ds-1_sort": "Date desc"
         }));
-        cfg.title_property = String::new();
-        let rendered = render_row(&long_page, &meta, &cfg);
-        assert_eq!(rendered.chars().count(), 120);
-        assert!(rendered.ends_with('…'));
+        let parsed = parse_plugin_config(&ctx).unwrap();
+        assert!(parsed.bases.is_empty());
 
-        // Unicode scalar truncation (no panic on multibyte chars).
-        let unicode_page = page_from_value(json!({
-            "object": "page",
-            "id": "p-unicode",
-            "properties": {
-                "Name": { "type": "title", "title": [ { "plain_text": "é".repeat(130) } ] }
-            }
-        }));
-        let rendered = render_row(&unicode_page, &meta, &cfg);
-        assert_eq!(rendered.chars().count(), 120);
-        assert!(rendered.ends_with('…'));
+        // `_template` inside a base object is ignored too.
+        let parsed = parse_cfg(json!({
+            "bases": [ { "id": "ds-1", "template": "{title}", "_template": "{title}" } ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.bases.len(), 1);
+        assert!(!parsed.bases[0].columns_configured);
 
-        // Unknown-only template falls back to the page title; no title -> "—".
-        cfg.template = "{Missing}".to_string();
-        assert_eq!(render_row(&page, &meta, &cfg), "Fix tray");
-        let empty_page = page_from_value(json!({ "object": "page", "id": "p-empty", "properties": {} }));
-        assert_eq!(render_row(&empty_page, &meta, &cfg), "—");
+        // Invalid shapes/JSON produce clear errors, never panic.
+        assert!(parse_cfg(json!("not valid json")).is_err());
+        assert!(parse_cfg(json!(42)).is_err());
+        assert!(parse_cfg(json!({ "bases": "nope" })).is_err());
+        assert!(parse_cfg(json!({ "bases": [] })).unwrap().bases.is_empty());
+        assert!(parse_cfg(json!({ "bases": null })).unwrap().bases.is_empty());
+        let missing = parse_plugin_config(&context(json!({}))).unwrap();
+        assert!(missing.bases.is_empty());
     }
 
     #[test]
-    fn query_plan_builds_notion_body_sort_filter_and_filter_properties() {
+    fn filter_maps_each_property_type_and_rejects_invalid_or_unsupported() {
+        let meta = meta();
+        let cases: Vec<(Value, Value)> = vec![
+            (
+                json!({ "property": "Name", "value": " roadmap " }),
+                json!({ "property": "Name", "title": { "contains": "roadmap" } }),
+            ),
+            (
+                json!({ "property": "Notes", "value": "line" }),
+                json!({ "property": "Notes", "rich_text": { "contains": "line" } }),
+            ),
+            (
+                json!({ "property": "Priority", "value": "High" }),
+                json!({ "property": "Priority", "select": { "equals": "High" } }),
+            ),
+            (
+                json!({ "property": "Status", "value": "Done" }),
+                json!({ "property": "Status", "status": { "equals": "Done" } }),
+            ),
+            (
+                json!({ "property": "Tags", "value": "urgent" }),
+                json!({ "property": "Tags", "multi_select": { "contains": "urgent" } }),
+            ),
+            (
+                json!({ "property": "Date", "value": "2026-12-30" }),
+                json!({ "property": "Date", "date": { "equals": "2026-12-30" } }),
+            ),
+            (
+                json!({ "property": "Points", "value": 3.5 }),
+                json!({ "property": "Points", "number": { "equals": 3.5 } }),
+            ),
+            (
+                json!({ "property": "Points", "value": "2" }),
+                json!({ "property": "Points", "number": { "equals": 2.0 } }),
+            ),
+            (
+                json!({ "property": "Done", "value": true }),
+                json!({ "property": "Done", "checkbox": { "equals": true } }),
+            ),
+            (
+                json!({ "property": "Done", "value": "false" }),
+                json!({ "property": "Done", "checkbox": { "equals": false } }),
+            ),
+            (
+                json!({ "property": "Assignee", "value": "user-1" }),
+                json!({ "property": "Assignee", "people": { "contains": "user-1" } }),
+            ),
+            (
+                json!({ "property": "Project", "value": "page-9" }),
+                json!({ "property": "Project", "relation": { "contains": "page-9" } }),
+            ),
+            (
+                json!({ "property": "ID", "value": 7 }),
+                json!({ "property": "ID", "unique_id": { "equals": 7 } }),
+            ),
+        ];
+        for (input, expected) in cases {
+            let filter = FilterSpec {
+                property: input["property"].as_str().unwrap().to_string(),
+                value: input["value"].clone(),
+            };
+            assert_eq!(map_filter(&filter, &meta).unwrap(), expected, "{input}");
+        }
+
+        let bad = [
+            json!({ "property": "Formula", "value": "x" }),
+            json!({ "property": "Missing", "value": "x" }),
+            json!({ "property": "Name", "value": "   " }),
+            json!({ "property": "Points", "value": "abc" }),
+            json!({ "property": "Done", "value": "maybe" }),
+            json!({ "property": "ID", "value": 1.5 }),
+        ];
+        for input in bad {
+            let filter = FilterSpec {
+                property: input["property"].as_str().unwrap().to_string(),
+                value: input["value"].clone(),
+            };
+            assert!(map_filter(&filter, &meta).is_err(), "{input} should be rejected");
+        }
+    }
+
+    #[test]
+    fn query_plan_builds_multiple_sorts_and_filters_with_and_and_filter_properties() {
         let meta = meta();
         let mut cfg = config("ds-1");
-        let plan = build_query_plan(&cfg, &meta).unwrap();
-        assert_eq!(plan.body, json!({ "page_size": 5 }));
-        assert_eq!(plan.filter_properties, vec!["Name", "Status", "Date"]);
-
-        cfg.limit = 10;
-        cfg.sort = "Date desc".to_string();
-        cfg.filter = "Status=Done".to_string();
+        cfg.columns = vec!["Notes".to_string()];
+        cfg.sorts = vec![
+            SortSpec {
+                property: "Status".to_string(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                property: "Date".to_string(),
+                direction: SortDirection::Descending,
+            },
+        ];
+        cfg.filters = vec![
+            FilterSpec {
+                property: "Status".to_string(),
+                value: json!("Done"),
+            },
+            FilterSpec {
+                property: "Done".to_string(),
+                value: json!(true),
+            },
+        ];
         let plan = build_query_plan(&cfg, &meta).unwrap();
         assert_eq!(
             plan.body,
             json!({
-                "page_size": 10,
-                "sorts": [ { "property": "Date", "direction": "descending" } ],
+                "page_size": 5,
+                "sorts": [
+                    { "property": "Status", "direction": "ascending" },
+                    { "property": "Date", "direction": "descending" }
+                ],
+                "filter": {
+                    "and": [
+                        { "property": "Status", "status": { "equals": "Done" } },
+                        { "property": "Done", "checkbox": { "equals": true } }
+                    ]
+                }
+            })
+        );
+        assert_eq!(
+            plan.filter_properties,
+            vec!["Name", "Notes", "Status", "Date", "Done"]
+        );
+
+        // Single filter is sent as a plain property filter; no sorts/filters omits both fields.
+        let mut single = cfg.clone();
+        single.sorts.clear();
+        single.filters.truncate(1);
+        let plan = build_query_plan(&single, &meta).unwrap();
+        assert_eq!(
+            plan.body,
+            json!({
+                "page_size": 5,
                 "filter": { "property": "Status", "status": { "equals": "Done" } }
             })
         );
-        assert_eq!(plan.filter_properties, vec!["Name", "Status", "Date"]);
 
-        cfg.filter = "{\"property\":\"Done\",\"checkbox\":{\"equals\":true}}".to_string();
-        let plan = build_query_plan(&cfg, &meta).unwrap();
+        let mut unknown_sort = cfg.clone();
+        unknown_sort.sorts.push(SortSpec {
+            property: "Nope".to_string(),
+            direction: SortDirection::Ascending,
+        });
+        let error = build_query_plan(&unknown_sort, &meta).unwrap_err();
+        assert!(error.contains("Sort property 'Nope'"));
+
+        let mut unsupported = config("ds-1");
+        unsupported.filters.push(FilterSpec {
+            property: "Formula".to_string(),
+            value: json!("x"),
+        });
+        let error = build_query_plan(&unsupported, &meta).unwrap_err();
+        assert!(error.contains("not supported"));
+
+        let default_plan = build_query_plan(&config("ds-1"), &meta).unwrap();
         assert_eq!(
-            plan.body["filter"],
-            json!({ "property": "Done", "checkbox": { "equals": true } })
+            default_plan.body,
+            json!({ "page_size": DEFAULT_LIMIT })
+        );
+        assert_eq!(
+            default_plan.filter_properties,
+            vec!["Name", "Status", "Date"]
+        );
+    }
+
+    #[test]
+    fn renders_title_plus_enabled_columns_order_truncation_and_fallbacks() {
+        let meta = meta();
+        let page = base_page();
+
+        // Explicit columns: title first, saved order (Status, Date), separated by two spaces.
+        let cfg = config("ds-1");
+        assert_eq!(
+            render_row(&page, &meta, &cfg),
+            "Fix tray  In Progress  2026-12-30"
         );
 
-        cfg.filter = "Status=".to_string();
-        assert!(build_query_plan(&cfg, &meta).is_err());
-        cfg.filter = String::new();
-        cfg.sort = "Missing asc".to_string();
-        assert!(build_query_plan(&cfg, &meta).is_err());
+        // Title property is skipped from columns, unknown/missing columns ignored; values
+        // collapse internal whitespace including newlines.
+        let mut custom = config("ds-1");
+        custom.columns = vec![
+            "Notes".to_string(),
+            "Name".to_string(),
+            "Priority".to_string(),
+            "Missing".to_string(),
+        ];
+        assert_eq!(
+            render_row(&page, &meta, &custom),
+            "Fix tray  line one line two  High"
+        );
+
+        // Explicit empty columns = title only.
+        let mut title_only = config("ds-1");
+        title_only.columns.clear();
+        assert_eq!(render_row(&page, &meta, &title_only), "Fix tray");
+
+        // Missing columns configuration defaults to all non-title properties in schema order.
+        let mut all = config("ds-1");
+        all.columns_configured = false;
+        all.columns.clear();
+        assert_eq!(
+            render_row(&page, &meta, &all),
+            "Fix tray  2026-12-30  line one line two  High  In Progress"
+        );
+
+        // Truncation to 120 scalar values with ellipsis; empty page falls back to em dash.
+        let long_title = "x".repeat(200);
+        let long_page = page_from_value(json!({
+            "object": "page",
+            "id": "p-long",
+            "properties": {
+                "Name": { "type": "title", "title": [ { "plain_text": long_title } ] }
+            }
+        }));
+        let row = render_row(&long_page, &meta, &title_only);
+        assert_eq!(row.chars().count(), ROW_MAX_CHARS);
+        assert!(row.ends_with('…'));
+
+        let empty_page = page_from_value(json!({
+            "object": "page",
+            "id": "p-empty",
+            "properties": {}
+        }));
+        assert_eq!(render_row(&empty_page, &meta, &title_only), "—");
+    }
+
+    #[test]
+    fn sections_are_collapsed_by_default_and_serialize_collapsed_true() {
+        let meta = meta();
+        let cfg = config("ds-1");
+        let pages = vec![base_page()];
+        let success = success_section(&cfg, &meta, &pages, "Tasks");
+        let pending = pending_section(&cfg, "Tasks", Some(&meta));
+        let error = error_section(&cfg, "Tasks", Some(&meta), "boom");
+        assert!(success.collapsed);
+        assert!(pending.collapsed);
+        assert!(error.collapsed);
+
+        let output = PluginOutput::from_sections([success, pending, error]);
+        let value: Value = serde_json::from_str(&output.to_json(12)).unwrap();
+        let sections = value["sections"].as_array().unwrap();
+        for section in sections {
+            assert_eq!(section["collapsed"], true);
+        }
+        assert_eq!(sections[2]["error"], "boom");
     }
 
     #[test]
@@ -2639,7 +1985,7 @@ mod tests {
         assert_eq!(section.max_rows, Some(2));
         assert_eq!(section.items.len(), 1);
         assert_eq!(section.items[0].id.as_deref(), Some("page-1"));
-        assert_eq!(section.items[0].text, "Fix tray In Progress 2026-12-30");
+        assert_eq!(section.items[0].text, "Fix tray  In Progress  2026-12-30");
         let summary = section.summary.as_ref().unwrap();
         assert_eq!(summary.tone, Tone::Crit);
         assert!(summary.text.starts_with("Update failed:"));
@@ -2833,10 +2179,22 @@ mod tests {
             Some("2 rows")
         );
 
-        // Template/columns/limit (query-affecting) changes reset too.
-        let mut template_changed = cfg.clone();
-        template_changed.template = "{title}!".to_string();
-        assert_ne!(marker_config_fingerprint(&template_changed), fingerprint);
+        // Columns/sorts/filters/limit (query-affecting) changes reset too.
+        let mut columns_changed = cfg.clone();
+        columns_changed.columns = vec!["Notes".to_string()];
+        assert_ne!(marker_config_fingerprint(&columns_changed), fingerprint);
+        let mut sorts_changed = cfg.clone();
+        sorts_changed.sorts.push(SortSpec {
+            property: "Date".to_string(),
+            direction: SortDirection::Descending,
+        });
+        assert_ne!(marker_config_fingerprint(&sorts_changed), fingerprint);
+        let mut filters_changed = cfg.clone();
+        filters_changed.filters.push(FilterSpec {
+            property: "Status".to_string(),
+            value: json!("Done"),
+        });
+        assert_ne!(marker_config_fingerprint(&filters_changed), fingerprint);
     }
 
     #[test]
@@ -3018,7 +2376,7 @@ mod tests {
         assert_eq!(success.max_rows, Some(2));
         assert_eq!(success.items.len(), 2);
         assert_eq!(success.items[0].id.as_deref(), Some("page-1"));
-        assert_eq!(success.items[0].text, "Fix tray In Progress 2026-12-30");
+        assert_eq!(success.items[0].text, "Fix tray  In Progress  2026-12-30");
         assert_eq!(success.items[1].id.as_deref(), Some("page-2"));
         assert_eq!(
             success.summary.as_ref().map(|summary| summary.text.as_str()),

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Notion — Settings</title>
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Notion <span class="muted">settings</span></h1>
+      <div class="muted small">Token, databases, columns, sorts and filters. Saved config refreshes the OSD immediately.</div>
+    </div>
+    <button id="close-settings" type="button" class="ghost" title="Close settings window">Close</button>
+  </header>
+
+  <div id="bridge-error" class="notice crit hidden" role="alert"></div>
+
+  <main id="app">
+    <section class="card" id="token-card" aria-labelledby="token-heading">
+      <div class="card-head">
+        <h2 id="token-heading">1. Notion token</h2>
+        <span id="token-status" class="badge neutral">Checking…</span>
+      </div>
+      <p class="muted small">
+        Stored as the declared secret <code>notion_token</code> in Windows Credential Manager; it is
+        never shown again, written to config.json, storage or logs.
+      </p>
+      <div class="row wrap">
+        <input id="token-input" type="password" autocomplete="off" spellcheck="false"
+               placeholder="Paste Notion Integration Token (ntn_…)" class="grow" aria-label="Notion Integration Token">
+        <button id="save-token" type="button" class="primary">Save token</button>
+        <button id="clear-token" type="button" class="danger">Clear</button>
+        <button id="test-token" type="button">Test</button>
+      </div>
+      <div id="token-result" class="notice hidden" role="status"></div>
+      <details class="guide">
+        <summary>How to create a token and share databases</summary>
+        <ol class="small muted">
+          <li>Open Notion → Settings → Connections (Developer portal) and create an internal
+            connection/API token; copy the token starting with <code>ntn_</code>.</li>
+          <li>In Notion open each database or parent page → <code>•••</code> → Connections →
+            add your connection (or edit Content access in the developer portal).</li>
+          <li>Only databases shared with the connection appear in discovery below.</li>
+        </ol>
+        <button id="open-connections" type="button" class="link-button">Open Notion developer connections ↗</button>
+      </details>
+    </section>
+
+    <section class="card" id="discovery-card" aria-labelledby="discovery-heading">
+      <div class="card-head">
+        <h2 id="discovery-heading">2. Databases</h2>
+        <span id="database-count" class="badge neutral">0 / 7 selected</span>
+      </div>
+      <p class="muted small">
+        Uses Notion API version <code>2026-12-01</code> and lists data sources shared with the
+        connection. Selected databases become collapsible OSD sections (up to 7).
+      </p>
+      <div class="row wrap">
+        <input id="db-filter" type="text" placeholder="Filter databases by name or id…" class="grow" aria-label="Filter discovered databases">
+        <button id="load-databases" type="button" class="primary">Load databases</button>
+      </div>
+      <div id="discovery-status" class="notice hidden" role="status"></div>
+      <div id="db-list" class="db-list" aria-live="polite"></div>
+    </section>
+
+    <section id="bases-section" aria-labelledby="bases-heading">
+      <div class="section-head">
+        <h2 id="bases-heading">3. Table settings</h2>
+        <span class="muted small">One configuration card per selected database.</span>
+      </div>
+      <div id="bases-empty" class="empty-state muted">
+        No databases selected yet. Add a token, click <strong>Load databases</strong>, then tick one
+        or more databases above.
+      </div>
+      <div id="bases"></div>
+    </section>
+  </main>
+
+  <footer class="savebar">
+    <div id="save-status" class="save-status muted" role="status">Loading saved settings…</div>
+    <div class="row">
+      <span id="dirty-indicator" class="badge warn hidden">Unsaved changes</span>
+      <button id="save-config" type="button" class="primary">Save &amp; Apply</button>
+    </div>
+  </footer>
+
+  <script src="settings.js"></script>
+</body>
+</html>
